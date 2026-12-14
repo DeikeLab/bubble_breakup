@@ -1,11 +1,20 @@
+// my_funcs.h -- tagging of droplets/bubbles and the interface output it writes. Include it after
+// fractions.h, curvature.h (tension.h), tag.h and sandbox/facets_output.h (plic_buffer). Contents:
+//   1. output_iface    interface/iface_<i>.bin: full PLIC + thin gas structures, written by
+//                      countDropsBubble_app (reuses its tags, volumes, areas, curvature)
+//   2. countDropsBubble_app   tagging of droplets/bubbles: tagging/*.out every step, and the interface
+//                      file when its last argument is a file name
+// Readers: python_scripts/read_iface.py (iface), python_scripts/tracking_* (tagging).
+// Tests: validation/run_all.sh.
+
 //
 // Relative tolerance for the untagged (orphan) volume/area warning in
-// countDropsBubble_app_v2. Can be overridden before including this file.
+// countDropsBubble_app. Can be overridden before including this file.
 #ifndef ORPHAN_TOL
 # define ORPHAN_TOL 1e-6
 #endif
 //
-// Axisymmetric runs (axi.h), countDropsBubble_app_v2 only: dv() is the
+// Axisymmetric runs (axi.h), dv() is the
 // volume per radian, and the interface area and the error estimates are
 // weighted in the same way. Volume, area and volume errors are written
 // multiplied by 2 pi (values of the 3D DPS), the centroid and the velocity
@@ -19,6 +28,239 @@
 # define D_PHYS dimension
 #endif
 //
+
+// ============================================================
+// 1. interface output with thin gas structures: output_iface
+// ============================================================
+// Run-time diagnostics of thin gas structures (threads, necks, ligaments) for the sub-Hinze analysis
+// (hit_tex/pb_hit.tex, measurements M6, M9, M10 and the local pressure of M7).
+//
+// ============================================================
+// countDropsBubble_app (..., p, name): with name != NULL, ONE binary file per printed step
+// (e.g. "interface/iface_000909250.bin"), written by the tagging itself so that its gas tags, region
+// volumes/areas and curvature are reused (no tag/curvature/area pass here):
+//   header = int32 istep, float64 t, int32 nplic, int32 nthin, int32 NTHIN   (24 bytes)
+//   then nplic x 7 float32  : PLIC of every interfacial cell (plic_buffer: x y z, normal
+//                             gas -> liquid, area)
+//   then nthin x NTHIN float32 : one sample per interfacial cell that belongs to a THIN gas structure:
+//   - the height-function curvature is defined and the local radius 1/|kb| < thin_rmax
+//     (global, default 0 -> THIN_CELLS * Delta_min), kb = - kappa(c) (positive for a convex bubble:
+//     cylinder of radius a -> ~1/a, sphere -> 4/d);
+//   - and the cell is not on a (near-)sphere: EITHER its region is not spherical, sphericity
+//     psi_j = pi d_j^2 / A_j < THIN_PSI (d_j volume-equivalent diameter, A_j interface area of the
+//     region; sphere 1, 2:1 spheroid 0.93, free ligament of length 10 a ~0.64), OR the cell is much
+//     more curved than the region's sphere, kb > THIN_KSPH * 4 / d_j (thread on a big body).
+// So isolated (near-)spherical bubbles are excluded; threads, necks, ligaments (free or attached)
+// are kept. (Curvature alone cannot do it: a short free thread has kb d_j ~ 4, as a sphere;
+// sphericity alone cannot either: a big bubble with a short thread has psi ~ 0.9.)
+// Region ids: the tags of countDropsBubble_app itself, with its owner rule for interfacial cells,
+// so id j (1-based) = column 2 of tagging/bubbles_f1.out + 1 at this istep.
+// 2D / axi (validation runs): (x, y) = (axis, radius), z = 0; area = ring area 2 pi y L in axi;
+// gradient zz = hoop strain u_r/r in axi. (The PLIC block keeps plic_buffer: segment length.)
+// Thin sample columns:
+//   0-2   PLIC centroid x, y, z
+//   3-5   unit normal, gas -> liquid
+//   6     facet area
+//   7     kb (bubble-convex mean curvature, 1/length)
+//   8     Delta (cell size)
+//   9     region id j (1-based, as tagging)
+//   10-12 velocity u (cell)
+//   13-21 velocity gradient du_i/dx_k (centred, cell), order xx xy xz yx yy yz zx zy zz
+//   22    pressure p in the cell
+//   23    pressure 2 cells into the liquid along the dominant normal axis (local liquid pressure)
+// (region volume, centroid, velocity: tagging/bubbles_f1.out, row j at this istep; not repeated here)
+// Thread axis, radius profile r(s), neck radius and its time history, tip position, taper and the
+// axial strain e.(grad u).e follow in post-processing (python_scripts/read_iface.py).
+// Serial: stdio; MPI: collective MPI-IO into one file. Reader: python_scripts/read_iface.py.
+// ============================================================
+#ifndef THIN_CELLS
+# define THIN_CELLS 16.  // keep structures with local radius < THIN_CELLS * Delta_min
+#endif
+#ifndef THIN_PSI
+# define THIN_PSI 0.9    // keep regions with sphericity pi d^2 / A below this
+#endif
+#ifndef THIN_KSPH
+# define THIN_KSPH 1.5   // or keep cells with kb > THIN_KSPH * (sphere curvature 4 / d_j)
+#endif
+double thin_rmax = 0.;   // keep local radius 1/|kb| < thin_rmax; 0: THIN_CELLS * Delta_min
+#define NTHIN 24
+
+// Thin samples from the gas tags of countDropsBubble_app (passed by output_iface):
+// m = tags (operators for tags set), n = number of regions, vol/area = per-region volume and interface
+// area (reduced over MPI; per radian in AXI), kappa = curvature of c. Nothing is recomputed here.
+static float * thin_buffer (scalar c, vector u, scalar p, scalar m, int n,
+                            const double * vol, const double * area, scalar kappa, int *nk_out)
+{
+  double dmin = L0/(1 << grid->maxdepth);
+  double kthin = 1./(thin_rmax > 0. ? thin_rmax : THIN_CELLS*dmin);
+
+  // pass 1: count, pass 2: fill
+  int nk = 0;
+  foreach (serial)
+    if (c[] > 1e-6 && c[] < 1. - 1e-6 && kappa[] != nodata && fabs(kappa[]) > kthin)
+      nk++;
+  float * buf = (nk > 0) ? malloc (NTHIN*nk*sizeof(float)) : NULL;
+  int k = 0;
+  foreach (serial)
+    if (c[] > 1e-6 && c[] < 1. - 1e-6 && kappa[] != nodata && fabs(kappa[]) > kthin && buf) {
+      coord nb = interface_normal (point, c), pc;
+#if dimension == 2
+      nb.z = 0.;
+#endif
+      double alpha = plane_alpha (c[], nb);
+      double Ac = pow (Delta, dimension - 1)*plane_area_center (nb, alpha, &pc);
+#if dimension == 2
+      pc.z = 0.;
+#endif
+      // region (1-based, 0 = none): the tag nearest to the PLIC centroid in the 3x3(x3) stencil,
+      // the owner rule of the interface loop of tagging
+      coord oi = {x + pc.x*Delta, y + pc.y*Delta, z + pc.z*Delta};
+      int j = 0;
+      double d2min = HUGE;
+      foreach_neighbor(1)
+        if (m[] > 0 && (int) m[] <= n) {
+          double d2 = sq(x - oi.x) + sq(y - oi.y) + sq(z - oi.z);
+          if (d2 < d2min) d2min = d2, j = (int) m[];
+        }
+      double kb = - kappa[];
+      double dj = j ? cbrt (6.*AXI_FACTOR*vol[j - 1]/pi) : 0.;
+      double Aj = j ? AXI_FACTOR*area[j - 1] : 0.;
+      if (j && Aj > 0. && (pi*sq(dj)/Aj < THIN_PSI || kb*dj > 4.*THIN_KSPH)) {
+      double nn = sqrt (sq(nb.x) + sq(nb.y) + sq(nb.z));
+      coord ng = {nn > 0. ? - nb.x/nn : 0., nn > 0. ? - nb.y/nn : 0., nn > 0. ? - nb.z/nn : 0.};
+      float * r = buf + NTHIN*k;
+      r[0] = x + pc.x*Delta, r[1] = y + pc.y*Delta, r[2] = z + pc.z*Delta;
+#if AXI
+      Ac *= 2.*pi*r[1];     // ring area (x = axis, y = radius)
+#endif
+      r[3] = ng.x, r[4] = ng.y, r[5] = ng.z;
+      r[6] = Ac;
+      r[7] = kb;
+      r[8] = Delta;
+      r[9] = j;
+#if dimension == 2
+      // 2D / axi: (x, y) = (axis, radius); the 3x3 layout is kept, out-of-plane terms 0 except the axi
+      // hoop strain u_r/r in zz (so that the trace is div u in both cases)
+      r[10] = u.x[], r[11] = u.y[], r[12] = 0.;
+      r[13] = (u.x[1] - u.x[-1])/(2.*Delta);
+      r[14] = (u.x[0,1] - u.x[0,-1])/(2.*Delta);
+      r[15] = 0.;
+      r[16] = (u.y[1] - u.y[-1])/(2.*Delta);
+      r[17] = (u.y[0,1] - u.y[0,-1])/(2.*Delta);
+      r[18] = r[19] = r[20] = 0.;
+#if AXI
+      r[21] = u.y[]/max(y, Delta/2.);
+#else
+      r[21] = 0.;
+#endif
+      r[22] = p[];
+      if (fabs(ng.x) >= fabs(ng.y))
+        r[23] = ng.x > 0. ? p[2] : p[-2];
+      else
+        r[23] = ng.y > 0. ? p[0,2] : p[0,-2];
+#else
+      r[10] = u.x[], r[11] = u.y[], r[12] = u.z[];
+      r[13] = (u.x[1] - u.x[-1])/(2.*Delta);
+      r[14] = (u.x[0,1] - u.x[0,-1])/(2.*Delta);
+      r[15] = (u.x[0,0,1] - u.x[0,0,-1])/(2.*Delta);
+      r[16] = (u.y[1] - u.y[-1])/(2.*Delta);
+      r[17] = (u.y[0,1] - u.y[0,-1])/(2.*Delta);
+      r[18] = (u.y[0,0,1] - u.y[0,0,-1])/(2.*Delta);
+      r[19] = (u.z[1] - u.z[-1])/(2.*Delta);
+      r[20] = (u.z[0,1] - u.z[0,-1])/(2.*Delta);
+      r[21] = (u.z[0,0,1] - u.z[0,0,-1])/(2.*Delta);
+      r[22] = p[];
+      // liquid side: 2 cells along the dominant component of the gas -> liquid normal
+      double ax = fabs(ng.x), ay = fabs(ng.y), az = fabs(ng.z);
+      if (ax >= ay && ax >= az)
+        r[23] = ng.x > 0. ? p[2] : p[-2];
+      else if (ay >= az)
+        r[23] = ng.y > 0. ? p[0,2] : p[0,-2];
+      else
+        r[23] = ng.z > 0. ? p[0,0,2] : p[0,0,-2];
+#endif
+      k++;
+      }
+    }
+  *nk_out = k;
+  return buf;
+}
+
+#ifdef _MPI
+// Plain C (no Basilisk constructs): qcc does not parse MPI types and warns here; harmless.
+// Writes the two blocks of every rank collectively: PLIC block (all ranks, in rank order),
+// then thin block (all ranks, in rank order).
+static void iface_write_mpi (const char *name, int istep, double tt,
+                             float *bp, int kp, float *bt, int kt, long long tot[2])
+{
+  MPI_File fh;
+  int rank;
+  MPI_Comm_rank (MPI_COMM_WORLD, &rank);
+  MPI_File_open (MPI_COMM_WORLD, (char *) name, MPI_MODE_CREATE | MPI_MODE_WRONLY,
+                 MPI_INFO_NULL, &fh);
+  MPI_File_set_size (fh, 0);
+  long long kl[2] = {kp, kt}, before[2] = {0, 0};
+  MPI_Exscan (kl, before, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+  if (rank == 0)
+    before[0] = before[1] = 0;                 // MPI_Exscan leaves rank 0 undefined
+  MPI_Allreduce (kl, tot, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+  const long long head = 4*sizeof(int) + sizeof(double);
+  if (rank == 0) {
+    char h[4*sizeof(int) + sizeof(double)];
+    int np = (int) tot[0], nt = (int) tot[1], nfl = NTHIN;
+    memcpy (h, &istep, sizeof(int));
+    memcpy (h + sizeof(int), &tt, sizeof(double));
+    memcpy (h + sizeof(int) + sizeof(double), &np, sizeof(int));
+    memcpy (h + 2*sizeof(int) + sizeof(double), &nt, sizeof(int));
+    memcpy (h + 3*sizeof(int) + sizeof(double), &nfl, sizeof(int));
+    MPI_File_write_at (fh, 0, h, (int) head, MPI_BYTE, MPI_STATUS_IGNORE);
+  }
+  MPI_Offset o1 = head + before[0]*7*(long long) sizeof(float);
+  MPI_Offset o2 = head + tot[0]*7*(long long) sizeof(float) + before[1]*NTHIN*(long long) sizeof(float);
+  MPI_File_write_at_all (fh, o1, bp, 7*kp, MPI_FLOAT, MPI_STATUS_IGNORE);
+  MPI_File_write_at_all (fh, o2, bt, NTHIN*kt, MPI_FLOAT, MPI_STATUS_IGNORE);
+  MPI_File_close (&fh);
+}
+#endif
+
+// Writes the file `name` from the tags of countDropsBubble_app (called by it, see its last argument):
+// m = gas tags (tag operators set), n = number of regions, vol/area per region (reduced; per radian in
+// AXI), kappa = curvature of c. Global PLIC / thin counts of the last file in iface_n.
+long long iface_n[2] = {-1, -1};
+
+void output_iface (const char * name, int istep, scalar c, vector u, scalar p,
+                   scalar m, int n, const double * vol, const double * area, scalar kappa)
+{
+  int kp = 0, kt = 0;
+  float * bp = plic_buffer (c, &kp);
+  float * bt = thin_buffer (c, u, p, m, n, vol, area, kappa, &kt);
+#ifdef _MPI
+  iface_write_mpi (name, istep, t, bp, kp, bt, kt, iface_n);
+#else
+  iface_n[0] = kp, iface_n[1] = kt;
+  FILE * fp = fopen (name, "wb");
+  if (!fp)
+    perror (name);
+  else {
+    int nfl = NTHIN;
+    fwrite (&istep, sizeof(int), 1, fp);
+    fwrite (&t, sizeof(double), 1, fp);
+    fwrite (&kp, sizeof(int), 1, fp);
+    fwrite (&kt, sizeof(int), 1, fp);
+    fwrite (&nfl, sizeof(int), 1, fp);
+    if (kp > 0)
+      fwrite (bp, sizeof(float), 7*kp, fp);
+    if (kt > 0)
+      fwrite (bt, sizeof(float), NTHIN*kt, fp);
+    fclose (fp);
+  }
+#endif
+  free (bp);
+  free (bt);
+}
+// ============================================================
+// 2. tagging: countDropsBubble_app
+// ============================================================
 static void restriction_tag_max (Point point, scalar s) {
   double m = 0.;
   foreach_child()
@@ -147,440 +389,8 @@ static void kstats_fprint (FILE *fp, KStats *s, int j, double area)
 //
 //
 // ============================================================
-// countDropsBubble_app_v1
-// Original formulation:
-//  - volume, centroid and velocity summed over the tagged cells only
-//    (c >= 0.5 for droplets, c < 0.5 for bubbles; no nearest_tag)
-//  - first-order interfacial volume error estimate only
-//  - collective (MPI-safe) allocation check
-// Output columns (0-based) in name_2 / name_3 (only what the tracking uses):
-//   0 t, 1 istep, 2 j, 3 V, 4 A, 5-7 centroid, 8-10 velocity,
-//   11 dx max, 12 dV_err (1st order),
-//   13 extent = max over the interfacial cells of |x_c - x_i| + sqrt(D)/2 Delta,
-//      i.e. the radius of the smallest sphere centred at the centroid
-//      that contains the DPS (contact test of the tracking)
-//   14-19 central second moments per unit volume, (1/V) sum vol (x_i - xc_i)(x_j - xc_j):
-//      xx, yy, zz, xy, xz, yz (sphere of radius R: xx = yy = zz = R^2/5)
-//   20-27 curvature statistics (see KStats above): kmax, x, y, z of kmax,
-//      kmin, mean kappa, rms kappa, area fraction with |kappa| Delta > KAPPA_HI
-// ============================================================
-//
-void countDropsBubble_app_v1 (char *name_1, char *name_2, char *name_3,
-                              int istep, scalar c, vector u) {
-
-  scalar m1 = new scalar; // droplets
-  scalar m2 = new scalar; // bubbles
-
-  foreach() {
-    m1[] = (c[] >= 0.5);
-    m2[] = (c[] <  0.5);
-  }
-
-  int n1 = tag(m1);
-  int n2 = tag(m2);
-
-  for (scalar s in {m1, m2}) {
-    s.restriction  = restriction_tag_max; // parent takes a (nonzero) child tag
-    s.prolongation = refine_injection;    // halo children inherit the coarse leaf's tag
-  }
-  boundary ({m1, m2}); // redo restriction + halos with the new operators (also fills MPI ghosts)
-
-  // Volume information
-  double *v1 = (n1 > 0) ? calloc(n1, sizeof(double)) : NULL;
-  double *v2 = (n2 > 0) ? calloc(n2, sizeof(double)) : NULL;
-
-  // centroid information
-  double *c1x = (n1 > 0) ? calloc(n1, sizeof(double)) : NULL;
-  double *c1y = (n1 > 0) ? calloc(n1, sizeof(double)) : NULL;
-  double *c1z = (n1 > 0) ? calloc(n1, sizeof(double)) : NULL;
-
-  double *c2x = (n2 > 0) ? calloc(n2, sizeof(double)) : NULL;
-  double *c2y = (n2 > 0) ? calloc(n2, sizeof(double)) : NULL;
-  double *c2z = (n2 > 0) ? calloc(n2, sizeof(double)) : NULL;
-
-  // Velocity information
-  double *u1x = (n1 > 0) ? calloc(n1, sizeof(double)) : NULL;
-  double *u1y = (n1 > 0) ? calloc(n1, sizeof(double)) : NULL;
-  double *u1z = (n1 > 0) ? calloc(n1, sizeof(double)) : NULL;
-
-  double *u2x = (n2 > 0) ? calloc(n2, sizeof(double)) : NULL;
-  double *u2y = (n2 > 0) ? calloc(n2, sizeof(double)) : NULL;
-  double *u2z = (n2 > 0) ? calloc(n2, sizeof(double)) : NULL;
-
-  // Interfacial area
-  double *area1 = (n1 > 0) ? calloc(n1, sizeof(double)) : NULL;
-  double *area2 = (n2 > 0) ? calloc(n2, sizeof(double)) : NULL;
-
-  // Interfacial volume errors - first order
-  double *dA1 = (n1 > 0) ? calloc(n1, sizeof(double)) : NULL;
-  double *dA2 = (n2 > 0) ? calloc(n2, sizeof(double)) : NULL;
-
-  // Extent: max |x_c - x_i| + sqrt(D)/2 Delta over the interfacial cells
-  double *ext1 = (n1 > 0) ? calloc(n1, sizeof(double)) : NULL;
-  double *ext2 = (n2 > 0) ? calloc(n2, sizeof(double)) : NULL;
-
-  // AMR/grid information
-  double *dx1_max = (n1 > 0) ? calloc(n1, sizeof(double)) : NULL;
-
-  double *dx2_max = (n2 > 0) ? calloc(n2, sizeof(double)) : NULL;
-
-  // Central second moments (volume weighted): sum vol (x_i - xc_i)(x_j - xc_j)
-  double *s1xx = (n1 > 0) ? calloc(n1, sizeof(double)) : NULL;
-  double *s1yy = (n1 > 0) ? calloc(n1, sizeof(double)) : NULL;
-  double *s1zz = (n1 > 0) ? calloc(n1, sizeof(double)) : NULL;
-  double *s1xy = (n1 > 0) ? calloc(n1, sizeof(double)) : NULL;
-  double *s1xz = (n1 > 0) ? calloc(n1, sizeof(double)) : NULL;
-  double *s1yz = (n1 > 0) ? calloc(n1, sizeof(double)) : NULL;
-
-  double *s2xx = (n2 > 0) ? calloc(n2, sizeof(double)) : NULL;
-  double *s2yy = (n2 > 0) ? calloc(n2, sizeof(double)) : NULL;
-  double *s2zz = (n2 > 0) ? calloc(n2, sizeof(double)) : NULL;
-  double *s2xy = (n2 > 0) ? calloc(n2, sizeof(double)) : NULL;
-  double *s2xz = (n2 > 0) ? calloc(n2, sizeof(double)) : NULL;
-  double *s2yz = (n2 > 0) ? calloc(n2, sizeof(double)) : NULL;
-
-  // Interface curvature statistics
-  KStats k1s, k2s;
-  int kok = kstats_alloc(&k1s, n1) & kstats_alloc(&k2s, n2);
-
-  // Allocation check: decided collectively so all ranks leave together (no MPI deadlock)
-  int alloc_ok = kok && !((n1 > 0 && (!v1 || !c1x || !c1y || !c1z || !u1x || !u1y || !u1z || !area1 ||
-                  !dA1 || !dx1_max || !ext1 ||
-                  !s1xx || !s1yy || !s1zz || !s1xy || !s1xz || !s1yz)) ||
-      (n2 > 0 && (!v2 || !c2x || !c2y || !c2z || !u2x || !u2y || !u2z || !area2 ||
-                  !dA2 || !dx2_max || !ext2 ||
-                  !s2xx || !s2yy || !s2zz || !s2xy || !s2xz || !s2yz)));
-
-  if (!alloc_ok) {
-    fprintf(stderr, "countDropsBubble_app_v1: allocation failed on pid %d\n", pid());
-    fflush(stderr);
-  }
-#ifdef _MPI
-  MPI_Allreduce(MPI_IN_PLACE, &alloc_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-#endif
-
-  if (!alloc_ok) {
-
-    free(v1); free(v2);
-
-    free(c1x); free(c1y); free(c1z);
-    free(c2x); free(c2y); free(c2z);
-
-    free(u1x); free(u1y); free(u1z);
-    free(u2x); free(u2y); free(u2z);
-
-    free(area1); free(area2);
-    free(dA1); free(dA2);
-    free(ext1); free(ext2);
-
-    free(dx1_max);
-
-    free(dx2_max);
-
-    free(s1xx); free(s1yy); free(s1zz); free(s1xy); free(s1xz); free(s1yz);
-    free(s2xx); free(s2yy); free(s2zz); free(s2xy); free(s2xz); free(s2yz);
-    kstats_free(&k1s); kstats_free(&k2s);
-
-    delete({m1, m2});
-    return;
-  }
-
-  // Loops to compute volumetric quantities (tagged cells only)
-  foreach(serial) {
-    coord o = {x, y, z};
-
-    if (m1[] > 0) {
-      int j = (int)m1[] - 1;
-      if (j >= 0 && j < n1) {
-        double vol = dv()*c[];
-
-        v1[j]  += vol;
-
-        c1x[j] += vol*o.x;
-        c1y[j] += vol*o.y;
-        c1z[j] += vol*o.z;
-
-        u1x[j] += vol*u.x[];
-        u1y[j] += vol*u.y[];
-        u1z[j] += vol*u.z[];
-
-        dx1_max[j] = max(dx1_max[j], Delta);
-      }
-    }
-
-    if (m2[] > 0) {
-      int j = (int)m2[] - 1;
-      if (j >= 0 && j < n2) {
-        double vol = dv()*(1. - c[]);
-
-        v2[j]  += vol;
-
-        c2x[j] += vol*o.x;
-        c2y[j] += vol*o.y;
-        c2z[j] += vol*o.z;
-
-        u2x[j] += vol*u.x[];
-        u2y[j] += vol*u.y[];
-        u2z[j] += vol*u.z[];
-
-        dx2_max[j] = max(dx2_max[j], Delta);
-      }
-    }
-  }
-
-  // The extent needs each DPS's centroid inside the interface loop, so
-  // volume and centroid moments are reduced here.
-#ifdef _MPI
-  if (n1 > 0) {
-    MPI_Allreduce(MPI_IN_PLACE, v1,  n1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, c1x, n1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, c1y, n1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, c1z, n1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-  }
-  if (n2 > 0) {
-    MPI_Allreduce(MPI_IN_PLACE, v2,  n2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, c2x, n2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, c2y, n2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, c2z, n2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-  }
-#endif
-
-  // Central second moments about the (now global) centroid, same cells and
-  // weights as the volume loop above. Not periodic-aware, like the centroid.
-  foreach(serial) {
-    coord o = {x, y, z};
-
-    if (m1[] > 0) {
-      int j = (int)m1[] - 1;
-      if (j >= 0 && j < n1 && v1[j] > 0.) {
-        double vol = dv()*c[];
-        double dx_ = o.x - c1x[j]/v1[j], dy_ = o.y - c1y[j]/v1[j], dz_ = o.z - c1z[j]/v1[j];
-        s1xx[j] += vol*dx_*dx_; s1yy[j] += vol*dy_*dy_; s1zz[j] += vol*dz_*dz_;
-        s1xy[j] += vol*dx_*dy_; s1xz[j] += vol*dx_*dz_; s1yz[j] += vol*dy_*dz_;
-      }
-    }
-
-    if (m2[] > 0) {
-      int j = (int)m2[] - 1;
-      if (j >= 0 && j < n2 && v2[j] > 0.) {
-        double vol = dv()*(1. - c[]);
-        double dx_ = o.x - c2x[j]/v2[j], dy_ = o.y - c2y[j]/v2[j], dz_ = o.z - c2z[j]/v2[j];
-        s2xx[j] += vol*dx_*dx_; s2yy[j] += vol*dy_*dy_; s2zz[j] += vol*dz_*dz_;
-        s2xy[j] += vol*dx_*dy_; s2xz[j] += vol*dx_*dz_; s2yz[j] += vol*dy_*dz_;
-      }
-    }
-  }
-
-  // Interface quantities for bubbles/droplets using existing m1, m2 tags
-  scalar kappa[];
-  curvature (c, kappa);
-  foreach(serial) {
-    if (c[] > 1e-6 && c[] < 1. - 1e-6) {
-
-      // Calculation of interfacial quantities
-      coord n = interface_normal(point, c), p;
-      double alpha = plane_alpha(c[], n);
-      double Ac = pow(Delta, dimension - 1)*plane_area_center(n, alpha, &p);
-      // cell centre and half diagonal: bound of the distance of any point
-      // of the cell (and of its interface) from that centre
-      coord oc0 = {x, y, z};
-      double half_diag = 0.5*sqrt((double)dimension)*Delta;
-      // First-order error contribution
-      double dVc = Ac*Delta;
-
-      // Define PLIC coordinates in the interfacial cells
-      coord oi = {x,y,z};
-      foreach_dimension() {
-        oi.x += p.x*Delta;
-      }
-
-      // Owner of the interfacial cell: closest tagged cell in the stencil
-      int tag1 = 0;
-      int tag2 = 0;
-      double d1min = HUGE;
-      double d2min = HUGE;
-      foreach_neighbor(1) { // we use the 3x3x3 stencil to avoid ownership issue
-        double dist2 = 0.;
-        coord oc = {x,y,z};
-        foreach_dimension() {
-          dist2 += sq(oc.x - oi.x);
-        }
-        if (m1[] > 0. && dist2 < d1min) {
-          int candidate = (int)m1[];
-          if (candidate >= 1 && candidate <= n1) {
-            d1min = dist2;
-            tag1 = candidate;
-          }
-        }
-        if (m2[] > 0. && dist2 < d2min) {
-          int candidate = (int)m2[];
-          if (candidate >= 1 && candidate <= n2) {
-            d2min = dist2;
-            tag2 = candidate;
-          }
-        }
-      }
-
-      // Droplet owners
-      if (tag1 >= 1 && tag1 <= n1) {
-        int q = tag1 - 1;
-        area1[q] += Ac;
-        dA1[q]   += dVc;
-        if (kappa[] != nodata)
-          kstats_add(&k1s, q, kappa[], Ac, Delta, oi);
-        if (v1[q] > 0.) {
-          double r = sqrt(sq(oc0.x - c1x[q]/v1[q]) + sq(oc0.y - c1y[q]/v1[q]) +
-                          sq(oc0.z - c1z[q]/v1[q])) + half_diag;
-          ext1[q] = max(ext1[q], r);
-        }
-      }
-
-      // Bubble owners
-      if (tag2 >= 1 && tag2 <= n2) {
-        int q = tag2 - 1;
-        area2[q] += Ac;
-        dA2[q]   += dVc;
-        if (kappa[] != nodata)
-          kstats_add(&k2s, q, - kappa[], Ac, Delta, oi);
-        if (v2[q] > 0.) {
-          double r = sqrt(sq(oc0.x - c2x[q]/v2[q]) + sq(oc0.y - c2y[q]/v2[q]) +
-                          sq(oc0.z - c2z[q]/v2[q])) + half_diag;
-          ext2[q] = max(ext2[q], r);
-        }
-      }
-
-    }
-  }
-
-  // delete temporary array
-  delete({m1, m2});
-  kstats_reduce(&k1s, n1);
-  kstats_reduce(&k2s, n2);
-
-#ifdef _MPI
-  if (n1 > 0) {
-    MPI_Allreduce(MPI_IN_PLACE, u1x, n1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, u1y, n1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, u1z, n1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-
-    MPI_Allreduce(MPI_IN_PLACE, dx1_max, n1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-
-    MPI_Allreduce(MPI_IN_PLACE, area1, n1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, dA1, n1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, ext1, n1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-
-    MPI_Allreduce(MPI_IN_PLACE, s1xx, n1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, s1yy, n1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, s1zz, n1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, s1xy, n1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, s1xz, n1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, s1yz, n1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-  }
-
-  if (n2 > 0) {
-    MPI_Allreduce(MPI_IN_PLACE, u2x, n2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, u2y, n2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, u2z, n2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-
-    MPI_Allreduce(MPI_IN_PLACE, dx2_max, n2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-
-    MPI_Allreduce(MPI_IN_PLACE, area2, n2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, dA2, n2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, ext2, n2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-
-    MPI_Allreduce(MPI_IN_PLACE, s2xx, n2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, s2yy, n2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, s2zz, n2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, s2xy, n2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, s2xz, n2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, s2yz, n2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-  }
-#endif
-
-  if (pid() == 0) {
-    FILE *ftot = fopen(name_1, "a");
-    if (!ftot) {
-      perror(name_1);
-    } else {
-      fprintf(ftot, "%.10e %d %d %d\n",
-              t, istep, (int)(n1 - 1), (int)(n2 - 1));
-      fclose(ftot);
-    }
-
-    FILE *fdrop = fopen(name_2, "a");
-    if (!fdrop) {
-      perror(name_2);
-    } else {
-      for (int j = 0; j < n1; j++) {
-        if (v1[j] > 0.) {
-          fprintf(fdrop,
-                  "%.10e %d %d %.10e %.10e "
-                  "%.10e %.10e %.10e "
-                  "%.10e %.10e %.10e "
-                  "%.10e %.10e %.10e "
-                  "%.10e %.10e %.10e %.10e %.10e %.10e",
-                  t, istep, j, v1[j], area1[j],
-                  c1x[j]/v1[j], c1y[j]/v1[j], c1z[j]/v1[j],
-                  u1x[j]/v1[j], u1y[j]/v1[j], u1z[j]/v1[j],
-                  dx1_max[j], dA1[j], ext1[j],
-                  s1xx[j]/v1[j], s1yy[j]/v1[j], s1zz[j]/v1[j],
-                  s1xy[j]/v1[j], s1xz[j]/v1[j], s1yz[j]/v1[j]);
-          kstats_fprint(fdrop, &k1s, j, area1[j]);
-          fputc('\n', fdrop);
-        }
-      }
-      fclose(fdrop);
-    }
-
-    FILE *fbubb = fopen(name_3, "a");
-    if (!fbubb) {
-      perror(name_3);
-    } else {
-      for (int j = 0; j < n2; j++) {
-        if (v2[j] > 0.) {
-          fprintf(fbubb,
-                  "%.10e %d %d %.10e %.10e "
-                  "%.10e %.10e %.10e "
-                  "%.10e %.10e %.10e "
-                  "%.10e %.10e %.10e "
-                  "%.10e %.10e %.10e %.10e %.10e %.10e",
-                  t, istep, j, v2[j], area2[j],
-                  c2x[j]/v2[j], c2y[j]/v2[j], c2z[j]/v2[j],
-                  u2x[j]/v2[j], u2y[j]/v2[j], u2z[j]/v2[j],
-                  dx2_max[j], dA2[j], ext2[j],
-                  s2xx[j]/v2[j], s2yy[j]/v2[j], s2zz[j]/v2[j],
-                  s2xy[j]/v2[j], s2xz[j]/v2[j], s2yz[j]/v2[j]);
-          kstats_fprint(fbubb, &k2s, j, area2[j]);
-          fputc('\n', fbubb);
-        }
-      }
-      fclose(fbubb);
-    }
-  }
-
-  free(v1); free(v2);
-  free(area1); free(area2);
-
-  free(c1x); free(c1y); free(c1z);
-  free(c2x); free(c2y); free(c2z);
-
-  free(u1x); free(u1y); free(u1z);
-  free(u2x); free(u2y); free(u2z);
-
-  free(dx1_max);
-  free(dA1); free(ext1);
-
-  free(dx2_max);
-  free(dA2); free(ext2);
-
-  free(s1xx); free(s1yy); free(s1zz); free(s1xy); free(s1xz); free(s1yz);
-  free(s2xx); free(s2yy); free(s2zz); free(s2xy); free(s2xz); free(s2yz);
-  kstats_free(&k1s); kstats_free(&k2s);
-}
-//
-// ============================================================
-// countDropsBubble_app_v2
-// Current formulation:
+// countDropsBubble_app
+// Formulation:
 //  - sub-threshold interfacial volume attributed with nearest_tag
 //  - first-order and blended (curvature-based) volume error estimates
 //  - centroid error estimate: first-moment bound
@@ -603,8 +413,12 @@ void countDropsBubble_app_v1 (char *name_1, char *name_2, char *name_3,
 //      kmin, mean kappa, rms kappa, area fraction with |kappa| Delta > KAPPA_HI
 // ============================================================
 //
-void countDropsBubble_app_v2 (char *name_1, char *name_2, char *name_3,
-                              int istep, scalar c, vector u) {
+// iface_name != NULL: also writes the interface file iface_name (output_iface, section 5) from the
+// gas tags, volumes, areas and curvature computed here; p is sampled there. NULL: tagging only.
+void countDropsBubble_app (char *name_1, char *name_2, char *name_3,
+                           int istep, scalar c, vector u, scalar p, const char * iface_name) {
+
+  iface_n[0] = iface_n[1] = -1;
 
   scalar m1 = new scalar; // droplets
   scalar m2 = new scalar; // bubbles
@@ -698,7 +512,7 @@ void countDropsBubble_app_v2 (char *name_1, char *name_2, char *name_3,
                   !s2xx || !s2yy || !s2zz || !s2xy || !s2xz || !s2yz)));
 
   if (!alloc_ok) {
-    fprintf(stderr, "countDropsBubble_app_v2: allocation failed on pid %d\n", pid());
+    fprintf(stderr, "countDropsBubble_app: allocation failed on pid %d\n", pid());
     fflush(stderr);
   }
 #ifdef _MPI
@@ -854,7 +668,7 @@ void countDropsBubble_app_v2 (char *name_1, char *name_2, char *name_3,
     double frac1 = (tot1 + orphan1 > 0.) ? orphan1/(tot1 + orphan1) : 0.;
     double frac2 = (tot2 + orphan2 > 0.) ? orphan2/(tot2 + orphan2) : 0.;
     if (pid() == 0 && (frac1 > ORPHAN_TOL || frac2 > ORPHAN_TOL))
-      fprintf(stderr, "countDropsBubble_app_v2: t = %g, untagged volume "
+      fprintf(stderr, "countDropsBubble_app: t = %g, untagged volume "
               "%g (fraction %g) drops, %g (fraction %g) bubbles\n",
               t, orphan1, frac1, orphan2, frac2);
   }
@@ -967,8 +781,6 @@ void countDropsBubble_app_v2 (char *name_1, char *name_2, char *name_3,
     }
   }
 
-  // delete temporary array 
-  delete({m1, m2});
   kstats_reduce(&k1s, n1);
   kstats_reduce(&k2s, n2);
 
@@ -1016,6 +828,11 @@ void countDropsBubble_app_v2 (char *name_1, char *name_2, char *name_3,
   }
 #endif
 
+  // interface file from the gas tags, volumes, areas and curvature of this call
+  if (iface_name)
+    output_iface (iface_name, istep, c, u, p, m2, n2, v2, area2, kappa);
+  delete({m1, m2});
+
   // Area conservation check, same idea as for the volume
 #ifdef _MPI
   MPI_Allreduce(MPI_IN_PLACE, &orphanA1, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
@@ -1028,7 +845,7 @@ void countDropsBubble_app_v2 (char *name_1, char *name_2, char *name_3,
     double fracA1 = (totA1 + orphanA1 > 0.) ? orphanA1/(totA1 + orphanA1) : 0.;
     double fracA2 = (totA2 + orphanA2 > 0.) ? orphanA2/(totA2 + orphanA2) : 0.;
     if (pid() == 0 && (fracA1 > ORPHAN_TOL || fracA2 > ORPHAN_TOL))
-      fprintf(stderr, "countDropsBubble_app_v2: t = %g, untagged area "
+      fprintf(stderr, "countDropsBubble_app: t = %g, untagged area "
               "%g (fraction %g) drops, %g (fraction %g) bubbles\n",
               t, orphanA1, fracA1, orphanA2, fracA2);
   }

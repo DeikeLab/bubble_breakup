@@ -18,6 +18,11 @@ EVENT_SHAPE = {"continuation": (1, 1), "breakup": (1, 2), "coalescence": (2, 1),
 #   _v2, legacy  (21): as _v1, plus 19 dV_hat (blended), 20 dX_hat (first moment)
 #   _v1, current (14): 11 dx max, 12 dV_err, 13 extent
 #   _v2, current (16): 11 dx max, 12 dV_err, 13 dV_hat, 14 dX_hat, 15 extent
+#   _v1, extended (28): current 0-13 unchanged, then 14-19 second moments,
+#                       20-27 curvature statistics
+#   _v2, extended (30): current 0-15 unchanged, then 16-21 second moments,
+#                       22-29 curvature statistics
+#   (the extended columns are not used by the tracking)
 # The current layouts only hold what the tracking uses; the extent, max
 # |x_c - x_i| + sqrt(D)/2 Delta over the interfacial cells, is needed by the
 # parameter-free contact test (contact = "extent").
@@ -27,6 +32,8 @@ LAYOUTS = {
     (2, 21): {"dxma": 12, "area_err": 18, "dV_hat": 19, "dX_hat": 20},
     (1, 14): {"dxma": 11, "area_err": 12, "ext": 13},
     (2, 16): {"dxma": 11, "area_err": 12, "dV_hat": 13, "dX_hat": 14, "ext": 15},
+    (1, 28): {"dxma": 11, "area_err": 12, "ext": 13},
+    (2, 30): {"dxma": 11, "area_err": 12, "dV_hat": 13, "dX_hat": 14, "ext": 15},
 }
 BASE_COLS = {"vol": 3, "area": 4, "x": 5, "y": 6, "z": 7, "ux": 8, "uy": 9, "uz": 10}
 #

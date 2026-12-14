@@ -10,8 +10,8 @@
 #include "view.h"
 #include "sandbox/maxruntime.h"
 #include "sandbox/perfs.h"
-#include "sandbox/my_funcs.h"
 #include "sandbox/facets_output.h"
+#include "sandbox/my_funcs.h"
 
 /**
    Include density and viscosity ratios.*/
@@ -59,6 +59,7 @@ int counter_max = 2;
 int counter = 0;
 int counter_max_ens = 40;
 int counter_ens = 0;
+
 
 int main (int argc, char * argv[]) {
     
@@ -227,8 +228,6 @@ event init (i = 0) {
   sprintf (comm, "mkdir -p restart_ens");
   system(comm);
   sprintf (comm, "mkdir -p interface");
-  system(comm);
-  sprintf (comm, "mkdir -p tagging_v1");
   system(comm);
   sprintf (comm, "mkdir -p tagging");
   system(comm);
@@ -546,50 +545,24 @@ event tagging (i++) {
   if (single_ph == 0) {
 
     char name_1[100], name_2[100], name_3[100];
-    sprintf (name_1, "./tagging_v1/num_bubbles_droplets_f1.out");
-    sprintf (name_2, "./tagging_v1/droplets_f1.out");
-    sprintf (name_3, "./tagging_v1/bubbles_f1.out");
-    countDropsBubble_app_v1 (name_1, name_2, name_3, i, f, u);
-    
     sprintf (name_1, "./tagging/num_bubbles_droplets_f1.out");
     sprintf (name_2, "./tagging/droplets_f1.out");
     sprintf (name_3, "./tagging/bubbles_f1.out");
-    countDropsBubble_app_v2 (name_1, name_2, name_3, i, f, u);
 
-  }
-  
-}
+    // every 5 steps also interface/iface_<i>.bin (full PLIC + thin gas structures), written by the
+    // tagging from its own tags, region volumes/areas and curvature (sandbox/my_funcs.h, output_iface)
+    char name_if[256];
+    sprintf (name_if, "./interface/iface_%09d.bin", i);
+    countDropsBubble_app (name_1, name_2, name_3, i, f, u, p, i % 5 == 0 ? name_if : NULL);
 
-/** 
-   Interface */
-
-//event interface (t = 0.0; t <= t_end; t += t_phy/t_out_tag) {
-//event interface (i += 250) {
-/**
-   Compact binary interface output (sandbox/facets_output.h): one file per
-   output step, interface/plic_<istep>.bin, with the PLIC centroid, normal
-   and area of every interfacial cell (float32); written by all ranks into
-   the same file (serial or MPI). */
-
-event interface (i += 5) {
-
-  if (single_ph == 0) {
-
-    char name_plic[256];
-    sprintf (name_plic, "./interface/plic_%09d.bin", i);
-    output_plic (f, name_plic, i);
-
-    if (pid() == 0) {
-      fflush(stderr);
-      char name_1[80];
-      sprintf (name_1,"./interface/log_interface.out");
-      FILE * log_sim = fopen(name_1,"a");
-      fprintf (log_sim, "%8E %8E\n", t, 1.0*i);
-      fclose(log_sim);
+    if (i % 5 == 0 && pid() == 0) {
+      FILE * log_sim = fopen ("./interface/log_interface.out", "a");
+      fprintf (log_sim, "%.10e %d %lld %lld\n", t, i, iface_n[0], iface_n[1]);
+      fclose (log_sim);
     }
 
   }
-
+  
 }
 
 /**
