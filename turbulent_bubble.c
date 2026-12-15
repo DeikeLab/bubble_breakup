@@ -42,6 +42,7 @@ int do_restart_tw = 1;
 int do_ens = 1;
 double t_ed = 1.0;
 int input_ens = 1;
+int iout_geo = 5;
 
 /**
    Define some output frequencies. */
@@ -96,10 +97,12 @@ int main (int argc, char * argv[]) {
     t_ed = atof(argv[13]);
   if (argc > 14)
     input_ens = atoi(argv[14]);
+  if (argc > 15)
+    iout_geo = atoi(argv[15]);
   
-  if (argc < 15) {
+  if (argc < 16) {
 
-    fprintf(ferr, "Lack of command line arguments. Check! Need %d more arguments\n", 15-argc);
+    fprintf(ferr, "Lack of command line arguments. Check! Need %d more arguments\n", 16-argc);
     return 1;
 
   }
@@ -121,6 +124,7 @@ int main (int argc, char * argv[]) {
   fprintf(stderr, " do_ens = %d\n ", do_ens), fflush (stderr);
   fprintf(stderr, " Eddy-turnover time = %.10e\n ", t_ed), fflush (stderr);
   fprintf(stderr, " input_ens = %d\n ", input_ens), fflush (stderr);
+  fprintf(stderr, " iout_geo = %d\n ", iout_geo), fflush (stderr);
   fprintf(stderr, "************************\n"), fflush (stderr);
   
   /**
@@ -214,6 +218,7 @@ event init (i = 0) {
   fprintf(stderr, " do_ens = %d\n ", do_ens), fflush (stderr);
   fprintf(stderr, " Eddy-turnover time = %.10e\n ", t_ed), fflush (stderr);
   fprintf(stderr, " input_ens = %d\n ", input_ens), fflush (stderr);
+  fprintf(stderr, " iout_geo = %d\n ", iout_geo), fflush (stderr);
   fprintf(stderr, " Oh = %.10e\n ", mu1/sqrt(rho1*SIGMA*(2.*R0))), fflush (stderr);
   fprintf(stderr, "************************\n"), fflush (stderr);
 
@@ -549,13 +554,13 @@ event tagging (i++) {
     sprintf (name_2, "./tagging/droplets_f1.out");
     sprintf (name_3, "./tagging/bubbles_f1.out");
 
-    // every 5 steps also interface/iface_<i>.bin (full PLIC + thin gas structures), written by the
+    // every iout_geo steps also interface/iface_<i>.bin (full PLIC + thin gas structures), written by the
     // tagging from its own tags, region volumes/areas and curvature (sandbox/my_funcs.h, output_iface)
     char name_if[256];
     sprintf (name_if, "./interface/iface_%09d.bin", i);
-    countDropsBubble_app (name_1, name_2, name_3, i, f, u, p, i % 5 == 0 ? name_if : NULL);
+    countDropsBubble_app (name_1, name_2, name_3, i, f, u, p, i % iout_geo == 0 ? name_if : NULL);
 
-    if (i % 5 == 0 && pid() == 0) {
+    if (i % iout_geo == 0 && pid() == 0) {
       FILE * log_sim = fopen ("./interface/log_interface.out", "a");
       fprintf (log_sim, "%.10e %d %lld %lld\n", t, i, iface_n[0], iface_n[1]);
       fclose (log_sim);

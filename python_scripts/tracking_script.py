@@ -599,7 +599,7 @@ def run_case(
     N_start=0,
     N_end=None,
     st=1,
-    min_cells=6,
+    min_cells=4,
     periodic_bc=(1, 1, 1),
     order=1,
     event_types=EVENT_TYPES,
@@ -615,9 +615,9 @@ def run_case(
     """
     order = 1 : first-order method (unchanged). Input: _v1 tagging output.
     order = 2 : second-order method (Scapin & Deike). Input: _v2 tagging
-                output (countDropsBubble_app_v2), which also provides per DPS
-                  dV_hat (column 19): blended volume error, without C_V,
-                  dX_hat (column 20): first-moment position error, without C_X.
+                output (countDropsBubble_app), which also provides per DPS
+                  dV_hat (column 13): blended volume error, without C_V,
+                  dX_hat (column 14): first-moment position error, without C_X.
                 The event organization is the same for both orders.
     calibration = 'anchors': C_V, C_X of each pair of snapshots are the
                 largest r_V, r_X of its anchor continuations (unique,
@@ -758,7 +758,7 @@ def main():
     parser.add_argument('--N_start', type=int, default=0, help='First row/index in num_bubbles_droplets_f1.out.')
     parser.add_argument('--N_end', type=int, default=None, help='Exclusive upper index. Default: process all available pairs.')
     parser.add_argument('--st', type=int, default=1, help='Stride between snapshots.')
-    parser.add_argument('--min_cells', type=int, default=6, help='Resolution threshold N_c: minimum equivalent diameter of a DPS, in cells of the finest level. Default: 6.')
+    parser.add_argument('--min_cells', type=int, default=4, help='Resolution threshold N_c: minimum equivalent diameter of a DPS, in cells of the finest level. Default: 4 (2026-12 rerun; the 2026-10 data used 6).')
     #
     parser.add_argument('--lbox', type=float, nargs=3, required=True, metavar=('LX', 'LY', 'LZ'), help='Domain lengths.')
     parser.add_argument(
@@ -780,9 +780,9 @@ def main():
         help='Periodic flags in x/y/z. Default: 1 1 1.',
     )
     #
-    parser.add_argument('--order', type=int, choices=(1, 2),
-                        help='1: 1st-order method (_v1 input).'
-                             '2: 2nd-order method (_v2 input).')
+    parser.add_argument('--order', type=int, choices=(1, 2), default=2,
+                        help='2 (default): 2nd-order method, output of countDropsBubble_app. '
+                             '1: 1st-order method, legacy _v1 output only.')
     #
     parser.add_argument(
         '--event_types',
