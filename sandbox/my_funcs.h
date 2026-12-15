@@ -39,12 +39,12 @@
 // countDropsBubble_app (..., p, name): with name != NULL, ONE binary file per printed step
 // (e.g. "interface/iface_000909250.bin"), written by the tagging itself so that its gas tags, region
 // volumes/areas and curvature are reused (no tag/curvature/area pass here):
-//   header = int32 istep, float64 t, int32 nplic, int32 nthin, int32 NTHIN   (24 bytes)
-//   then nplic x 7 float32  : PLIC of every interfacial cell (plic_buffer: x y z, normal
-//                             gas -> liquid, area)
+//   header = int32 istep, float64 t, int32 nplic, int32 nthin, int32 NPLIC, int32 NTHIN   (28 bytes)
+//   then nplic x NPLIC float32 : every interfacial cell: PLIC centroid x y z, unit normal gas -> liquid,
+//                             area (plic_buffer), cell velocity ux uy uz (iface_plic_buffer)
 //   then nthin x NTHIN float32 : one sample per interfacial cell that belongs to a THIN gas structure:
 //   - the height-function curvature is defined and the local radius 1/|kb| < thin_rmax
-//     (global, default 0 -> THIN_CELLS * Delta_min), kb = - kappa(c) (positive for a convex bubble:
+//     (global, default 0 -> THIN_CELLS * Delta_min, THIN_CELLS = 24), kb = - kappa(c) (positive for a convex bubble:
 //     cylinder of radius a -> ~1/a, sphere -> 4/d);
 //   - and the cell is not on a (near-)sphere: EITHER its region is not spherical, sphericity
 //     psi_j = pi d_j^2 / A_j < THIN_PSI (d_j volume-equivalent diameter, A_j interface area of the
@@ -74,7 +74,7 @@
 // Serial: stdio; MPI: collective MPI-IO into one file. Reader: python_scripts/read_iface.py.
 // ============================================================
 #ifndef THIN_CELLS
-# define THIN_CELLS 16.  // keep structures with local radius < THIN_CELLS * Delta_min
+# define THIN_CELLS 24.  // keep structures with local radius < THIN_CELLS * Delta_min (We 6: threads up to ~22 dx)
 #endif
 #ifndef THIN_PSI
 # define THIN_PSI 0.9    // keep regions with sphericity pi d^2 / A below this
@@ -84,6 +84,35 @@
 #endif
 double thin_rmax = 0.;   // keep local radius 1/|kb| < thin_rmax; 0: THIN_CELLS * Delta_min
 #define NTHIN 24
+#define NPLIC 10
+
+// plic_buffer (7 floats per interfacial cell, sandbox/facets_output.h) + the cell velocity: same
+// cells, same foreach(serial) order, so row k of both loops is the same cell.
+static float * iface_plic_buffer (scalar c, vector u, int *nk)
+{
+  int k7 = 0;
+  float * b7 = plic_buffer (c, &k7);
+  float * b = k7 > 0 ? malloc (NPLIC*k7*sizeof(float)) : NULL;
+  int k = 0;
+  foreach(serial)
+    if (c[] > 1e-6 && c[] < 1. - 1e-6 && b) {
+      assert (k < k7);
+      for (int q = 0; q < 7; q++)
+        b[NPLIC*k + q] = b7[7*k + q];
+      b[NPLIC*k + 7] = u.x[];
+      b[NPLIC*k + 8] = u.y[];
+#if dimension > 2
+      b[NPLIC*k + 9] = u.z[];
+#else
+      b[NPLIC*k + 9] = 0.;
+#endif
+      k++;
+    }
+  assert (k == k7);
+  free (b7);
+  *nk = k;
+  return b;
+}
 
 // Thin samples from the gas tags of countDropsBubble_app (passed by output_iface):
 // m = tags (operators for tags set), n = number of regions, vol/area = per-region volume and interface
@@ -204,20 +233,21 @@ static void iface_write_mpi (const char *name, int istep, double tt,
   if (rank == 0)
     before[0] = before[1] = 0;                 // MPI_Exscan leaves rank 0 undefined
   MPI_Allreduce (kl, tot, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-  const long long head = 4*sizeof(int) + sizeof(double);
+  const long long head = 5*sizeof(int) + sizeof(double);
   if (rank == 0) {
-    char h[4*sizeof(int) + sizeof(double)];
-    int np = (int) tot[0], nt = (int) tot[1], nfl = NTHIN;
+    char h[5*sizeof(int) + sizeof(double)];
+    int np = (int) tot[0], nt = (int) tot[1], npl = NPLIC, nfl = NTHIN;
     memcpy (h, &istep, sizeof(int));
     memcpy (h + sizeof(int), &tt, sizeof(double));
     memcpy (h + sizeof(int) + sizeof(double), &np, sizeof(int));
     memcpy (h + 2*sizeof(int) + sizeof(double), &nt, sizeof(int));
-    memcpy (h + 3*sizeof(int) + sizeof(double), &nfl, sizeof(int));
+    memcpy (h + 3*sizeof(int) + sizeof(double), &npl, sizeof(int));
+    memcpy (h + 4*sizeof(int) + sizeof(double), &nfl, sizeof(int));
     MPI_File_write_at (fh, 0, h, (int) head, MPI_BYTE, MPI_STATUS_IGNORE);
   }
-  MPI_Offset o1 = head + before[0]*7*(long long) sizeof(float);
-  MPI_Offset o2 = head + tot[0]*7*(long long) sizeof(float) + before[1]*NTHIN*(long long) sizeof(float);
-  MPI_File_write_at_all (fh, o1, bp, 7*kp, MPI_FLOAT, MPI_STATUS_IGNORE);
+  MPI_Offset o1 = head + before[0]*NPLIC*(long long) sizeof(float);
+  MPI_Offset o2 = head + tot[0]*NPLIC*(long long) sizeof(float) + before[1]*NTHIN*(long long) sizeof(float);
+  MPI_File_write_at_all (fh, o1, bp, NPLIC*kp, MPI_FLOAT, MPI_STATUS_IGNORE);
   MPI_File_write_at_all (fh, o2, bt, NTHIN*kt, MPI_FLOAT, MPI_STATUS_IGNORE);
   MPI_File_close (&fh);
 }
@@ -227,12 +257,14 @@ static void iface_write_mpi (const char *name, int istep, double tt,
 // m = gas tags (tag operators set), n = number of regions, vol/area per region (reduced; per radian in
 // AXI), kappa = curvature of c. Global PLIC / thin counts of the last file in iface_n.
 long long iface_n[2] = {-1, -1};
+// iface_plic = 0: the file has no PLIC block (nplic = 0); the thin block is written as usual
+int iface_plic = 1;
 
 void output_iface (const char * name, int istep, scalar c, vector u, scalar p,
                    scalar m, int n, const double * vol, const double * area, scalar kappa)
 {
   int kp = 0, kt = 0;
-  float * bp = plic_buffer (c, &kp);
+  float * bp = iface_plic ? iface_plic_buffer (c, u, &kp) : NULL;
   float * bt = thin_buffer (c, u, p, m, n, vol, area, kappa, &kt);
 #ifdef _MPI
   iface_write_mpi (name, istep, t, bp, kp, bt, kt, iface_n);
@@ -242,14 +274,15 @@ void output_iface (const char * name, int istep, scalar c, vector u, scalar p,
   if (!fp)
     perror (name);
   else {
-    int nfl = NTHIN;
+    int npl = NPLIC, nfl = NTHIN;
     fwrite (&istep, sizeof(int), 1, fp);
     fwrite (&t, sizeof(double), 1, fp);
     fwrite (&kp, sizeof(int), 1, fp);
     fwrite (&kt, sizeof(int), 1, fp);
+    fwrite (&npl, sizeof(int), 1, fp);
     fwrite (&nfl, sizeof(int), 1, fp);
     if (kp > 0)
-      fwrite (bp, sizeof(float), 7*kp, fp);
+      fwrite (bp, sizeof(float), NPLIC*kp, fp);
     if (kt > 0)
       fwrite (bt, sizeof(float), NTHIN*kt, fp);
     fclose (fp);

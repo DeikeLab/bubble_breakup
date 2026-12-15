@@ -25,12 +25,13 @@ single_ph=1;
 do_restart_tw=0;
 do_ens=0;
 t_ie=2.;
-iout_geo=5.;
+iout_geo=5;
+iout_plic=50;
 #
 # Extract SBATCH time
 #
 SBATCH_TIME=$(grep -oP '(?<=#SBATCH --time=)[0-9:]*' $0)
 #
 srun turbulent_bubble -m $SBATCH_TIME $R0 $SIGMA $amp_force $mu1_in $FORCED $MAX_LEVEL $MIN_LEVEL \
-	                 $end_sim $t_phy $single_ph $do_restart_tw $do_ens $t_ie $iout_geo > out.log 2>&1
+	                 $end_sim $t_phy $single_ph $do_restart_tw $do_ens $t_ie $iout_geo $iout_plic > out.log 2>&1
 #
