@@ -3,8 +3,8 @@
 # Run it in an EMPTY directory for that case, e.g. .../multiphase/ReL_077_WeD06/ :
 #   bash do_setup_and_submit_ReL077.sh
 # For each realization sNN it creates sNN/ with the executable, the sources, restart_sp.bin (link to the
-# single-phase ensemble dump) and run.sh, and submits N_SEGMENTS chained 24 h jobs (afterok). Each job
-# restarts from restart.bin when it exists; once end.bin exists (t_end reached) the remaining jobs exit.
+# single-phase ensemble dump) and run.sh, and submits ONE 24 h job. Continue a run by hand: cd sNN; sbatch run.sh
+# (run.sh restarts from restart.bin when it exists).
 set -euo pipefail
 shopt -s nullglob    # a glob that matches nothing gives an empty list, not the pattern itself
 
@@ -12,15 +12,15 @@ shopt -s nullglob    # a glob that matches nothing gives an empty list, not the 
 # Cluster / Re_lambda settings
 # -------------------------------------------------------------------
 RE_TAG="077"
-RESTART_DIR="/scratch/gpfs/DEIKE/ns8802/bubbles/single_phase/ReL_077/restart_ens"   # stellar: check this path
+RESTART_DIR="/scratch/cimes/ns8802/bubbles/single_phase/ReL_077/restart_ens"   # stellar: check this path
 CODE_DIR="/home/ns8802/code/bubble_case"                  # turbulent_bubble.c, sandbox/, compile.sh
 SRC_EXE="${CODE_DIR}/turbulent_bubble/turbulent_bubble"   # built by compile.sh
 MPI_MODULE="intel-mpi/gcc/2021.3.1"
-ACCOUNT_LINE=""     # stellar: add "#SBATCH --account=..." if your allocation needs it
-MU1_IN=""           # MUST match the Re 77 precursor: read_case.py has 0.46640796787, run_stellar.sh 0.456407967868879
-T_ED=3.27            # used only by do_ens = 1 (ensemble generation); kept for the argument list
-IOUT_GEO=5           # interface file (thin block) every IOUT_GEO steps
-IOUT_PLIC=50         # full PLIC block every IOUT_PLIC steps
+MU1_IN="4.6640796787e-01"  # MUST match the Re 77 precursor: read_case.py has 0.46640796787, run_stellar.sh 0.456407967868879
+T_ED=3.30           # used only by do_ens = 1 (ensemble generation); kept for the argument list
+IOUT_GEO=5          # interface file (thin block) every IOUT_GEO steps
+IOUT_PLIC=50        # full PLIC block every IOUT_PLIC steps
+END_SIM=10000.      # absolute end time (t_end)
 
 # -------------------------------------------------------------------
 # User inputs
@@ -29,20 +29,20 @@ read -rp "Enter We label (e.g. 06, 15, 30, 45; job names only): " WE
 read -rp "Enter R0: " R0
 read -rp "Enter SIGMA: " SIGMA
 read -rp "Enter number of ensembles: " N_ENSEMBLES
-read -rp "Enter run duration T_RUN (simulation time after the restart dump): " T_RUN
-read -rp "Enter number of chained 24 h jobs per realization: " N_SEGMENTS
+read -rp "Enter MAX_LEVEL: " MAX_LEVEL
 
 # -------------------------------------------------------------------
 # Input validation
 # -------------------------------------------------------------------
 [[ -n "${MU1_IN}" ]] || { echo "FATAL ERROR: set MU1_IN at the top of this script (viscosity of the precursor)." >&2; exit 1; }
 num='^[0-9]+([.][0-9]+)?([eE][-+]?[0-9]+)?$'
-for v in R0 SIGMA T_RUN; do
+for v in R0 SIGMA; do
   [[ "${!v}" =~ $num ]] || { echo "FATAL ERROR: ${v} must be a positive number." >&2; exit 1; }
 done
-for v in N_ENSEMBLES N_SEGMENTS; do
+for v in N_ENSEMBLES MAX_LEVEL; do
   [[ "${!v}" =~ ^[1-9][0-9]*$ ]] || { echo "FATAL ERROR: ${v} must be a positive integer." >&2; exit 1; }
 done
+(( MAX_LEVEL > 5 )) || { echo "FATAL ERROR: MAX_LEVEL must be larger than MIN_LEVEL = 5." >&2; exit 1; }
 [[ "${WE}" =~ ^[0-9]+$ ]] || { echo "FATAL ERROR: We label must be digits." >&2; exit 1; }
 [[ -d "${RESTART_DIR}" ]] || { echo "FATAL ERROR: restart directory not found: ${RESTART_DIR}" >&2; exit 1; }
 [[ -f "${CODE_DIR}/turbulent_bubble.c" && -d "${CODE_DIR}/sandbox" ]] || {
@@ -58,7 +58,7 @@ done
 # -------------------------------------------------------------------
 # Check every restart file and target directory before doing anything
 # -------------------------------------------------------------------
-declare -a DUMPS T0S
+declare -a DUMPS
 for ((n = 0; n < N_ENSEMBLES; n++)); do
   ens=$(printf "s%02d" "${n}")
   dump_id=$(printf "%02d" "$((n + 1))")
@@ -70,20 +70,16 @@ for ((n = 0; n < N_ENSEMBLES; n++)); do
     exit 1
   fi
   [[ ! -e "${ens}" ]] || { echo "FATAL ERROR: ${ens}/ already exists here; use an empty case directory." >&2; exit 1; }
-  # dump time from the name dump_sNN_A<amp>_t<time>_L<level>.bin
-  t0=$(basename "${files[0]}" | sed -E 's/.*_t([0-9.eE+-]+)_L[0-9]+\.bin$/\1/')
-  [[ "${t0}" =~ ^[0-9.]+[eE][-+]?[0-9]+$|^[0-9.]+$ ]] || { echo "FATAL ERROR: cannot read the time from $(basename "${files[0]}")" >&2; exit 1; }
   DUMPS[n]="${files[0]}"
-  T0S[n]="${t0}"
 done
 
 echo
 echo "Re_lambda = ${RE_TAG}, We label = ${WE}"
 echo "R0 = ${R0}, SIGMA = ${SIGMA}, mu1_in = ${MU1_IN}"
-echo "realizations = ${N_ENSEMBLES}, T_RUN = ${T_RUN}, jobs per realization = ${N_SEGMENTS}"
+echo "realizations = ${N_ENSEMBLES}, end_sim = ${END_SIM}, MAX_LEVEL = ${MAX_LEVEL}"
 echo "iout_geo = ${IOUT_GEO}, iout_plic = ${IOUT_PLIC}"
 echo "executable = ${SRC_EXE}"
-read -rp "Submit $((N_ENSEMBLES * N_SEGMENTS)) jobs? [y/N] " ok
+read -rp "Submit ${N_ENSEMBLES} jobs? [y/N] " ok
 [[ "${ok}" == "y" ]] || { echo "Nothing submitted."; exit 0; }
 
 # -------------------------------------------------------------------
@@ -91,8 +87,7 @@ read -rp "Submit $((N_ENSEMBLES * N_SEGMENTS)) jobs? [y/N] " ok
 # -------------------------------------------------------------------
 for ((n = 0; n < N_ENSEMBLES; n++)); do
   ens=$(printf "s%02d" "${n}")
-  end_sim=$(awk -v a="${T0S[n]}" -v b="${T_RUN}" 'BEGIN { printf "%.10e", a + b }')
-  echo "Creating ${ens} from $(basename "${DUMPS[n]}") (t0 = ${T0S[n]}, end_sim = ${end_sim})"
+  echo "Creating ${ens} from $(basename "${DUMPS[n]}")"
 
   mkdir "${ens}"
   cp "${SRC_EXE}" "${ens}/"
@@ -108,7 +103,6 @@ for ((n = 0; n < N_ENSEMBLES; n++)); do
 #SBATCH --cpus-per-task=1
 #SBATCH --mem-per-cpu=4G
 #SBATCH --time=23:59:00
-${ACCOUNT_LINE}
 
 set -euo pipefail
 module purge
@@ -135,15 +129,10 @@ SBATCH_TIME=\$(grep -oP '(?<=#SBATCH --time=)[0-9:]+' "\$0")
 # arguments: R0 SIGMA amp_force mu1_in FORCED MAX_LEVEL MIN_LEVEL t_end t_phy single_ph do_restart_tw
 #            do_ens t_ed input_ens iout_geo iout_plic
 srun ./turbulent_bubble -m "\${SBATCH_TIME}" \\
-    ${R0} ${SIGMA} 0.10 ${MU1_IN} 1 10 5 ${end_sim} 1. 0 "\${do_restart_tw}" \\
+    ${R0} ${SIGMA} 0.10 ${MU1_IN} 1 ${MAX_LEVEL} 5 ${END_SIM} 1. 0 "\${do_restart_tw}" \\
     0 ${T_ED} 0 ${IOUT_GEO} ${IOUT_PLIC} >> out.log 2>> err.log
 EOF
   chmod +x "${ens}/run.sh"
 
-  ( cd "${ens}"
-    jid=$(sbatch --parsable run.sh)
-    for ((k = 1; k < N_SEGMENTS; k++)); do
-      jid=$(sbatch --parsable --dependency=afterok:"${jid}" run.sh)
-    done
-    echo "  submitted ${N_SEGMENTS} chained jobs, last ${jid}" )
+  ( cd "${ens}" && sbatch run.sh )
 done

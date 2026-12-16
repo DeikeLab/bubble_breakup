@@ -16,7 +16,7 @@ ulimit -s unlimited
 R0=8.0;                 
 SIGMA=123;                       
 amp_force=0.10;                       
-mu1_in=0.456407967868879;                       
+mu1_in=4.6640796787e-01;                       
 FORCED=1;
 MAX_LEVEL=8;                   
 MIN_LEVEL=5;                  
@@ -25,7 +25,7 @@ t_phy=1.;
 single_ph=1;
 do_restart_tw=0;
 do_ens=0;
-t_ie=2.;
+t_ie=3.30;
 input_ens=1;
 iout_geo=5;
 iout_plic=50;
