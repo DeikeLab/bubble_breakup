@@ -444,10 +444,17 @@ static void kstats_fprint (FILE *fp, KStats *s, int j, double area)
 //      xx, yy, zz, xy, xz, yz (sphere of radius R: xx = yy = zz = R^2/5)
 //   22-29 curvature statistics (see KStats above): kmax, x, y, z of kmax,
 //      kmin, mean kappa, rms kappa, area fraction with |kappa| Delta > KAPPA_HI
+//   Centroid, moments, dX_err and extent are periodic-aware: track with --centroids periodic.
 // ============================================================
 //
 // iface_name != NULL: also writes the interface file iface_name (output_iface, section 5) from the
 // gas tags, volumes, areas and curvature computed here; p is sampled there. NULL: tagging only.
+// Periodic-aware geometry: each region gets a reference point r (circular mean of its cells along
+// periodic directions); centroid = r + sum vol pmi(x - r) / V, exact if the region spans < L0/2 around r.
+// All distances to the centroid are minimum images (pmi).
+static inline double pmi (double d, bool per) { return per ? d - L0*round(d/L0) : d; }
+static inline double pwrap (double x, double x0, bool per) { return per ? x - L0*floor((x - x0)/L0) : x; }
+
 void countDropsBubble_app (char *name_1, char *name_2, char *name_3,
                            int istep, scalar c, vector u, scalar p, const char * iface_name) {
 
@@ -491,6 +498,13 @@ void countDropsBubble_app (char *name_1, char *name_2, char *name_3,
   double *u2x = (n2 > 0) ? calloc(n2, sizeof(double)) : NULL;
   double *u2y = (n2 > 0) ? calloc(n2, sizeof(double)) : NULL;
   double *u2z = (n2 > 0) ? calloc(n2, sizeof(double)) : NULL;
+
+  // circular sums q (cos, sin per direction), reference r, first moments f about r
+  bool per[3] = {Period.x, Period.y, Period.z};
+  double org[3] = {X0, Y0, Z0};
+  double *q1 = (n1 > 0) ? calloc(6*n1, sizeof(double)) : NULL, *q2 = (n2 > 0) ? calloc(6*n2, sizeof(double)) : NULL;
+  double *r1 = (n1 > 0) ? calloc(3*n1, sizeof(double)) : NULL, *r2 = (n2 > 0) ? calloc(3*n2, sizeof(double)) : NULL;
+  double *f1 = (n1 > 0) ? calloc(3*n1, sizeof(double)) : NULL, *f2 = (n2 > 0) ? calloc(3*n2, sizeof(double)) : NULL;
 
   // Interfacial area
   double *area1 = (n1 > 0) ? calloc(n1, sizeof(double)) : NULL;
@@ -537,10 +551,10 @@ void countDropsBubble_app (char *name_1, char *name_2, char *name_3,
   int kok = kstats_alloc(&k1s, n1) & kstats_alloc(&k2s, n2);
 
   // Allocation check: decided collectively so all ranks leave together (no MPI deadlock)
-  int alloc_ok = kok && !((n1 > 0 && (!v1 || !c1x || !c1y || !c1z || !u1x || !u1y || !u1z || !area1 ||
+  int alloc_ok = kok && !((n1 > 0 && (!q1 || !r1 || !f1 || !v1 || !c1x || !c1y || !c1z || !u1x || !u1y || !u1z || !area1 ||
                   !dA1_1 || !dA1_2 || !dx1_max || !xe1 || !ext1 ||
                   !s1xx || !s1yy || !s1zz || !s1xy || !s1xz || !s1yz)) ||
-      (n2 > 0 && (!v2 || !c2x || !c2y || !c2z || !u2x || !u2y || !u2z || !area2 ||
+      (n2 > 0 && (!q2 || !r2 || !f2 || !v2 || !c2x || !c2y || !c2z || !u2x || !u2y || !u2z || !area2 ||
                   !dA2_1 || !dA2_2 || !dx2_max || !xe2 || !ext2 ||
                   !s2xx || !s2yy || !s2zz || !s2xy || !s2xz || !s2yz)));
 
@@ -555,6 +569,7 @@ void countDropsBubble_app (char *name_1, char *name_2, char *name_3,
   if (!alloc_ok) {
 
     free(v1); free(v2);
+    free(q1); free(q2); free(r1); free(r2); free(f1); free(f2);
 
     free(c1x); free(c1y); free(c1z);
     free(c2x); free(c2y); free(c2z);
@@ -601,6 +616,14 @@ void countDropsBubble_app (char *name_1, char *name_2, char *name_3,
         c1x[j] += vol*o.x;
         c1y[j] += vol*o.y;
         c1z[j] += vol*o.z;
+        {
+          double oo[3] = {o.x, o.y, o.z};
+          for (int k = 0; k < 3; k++)
+            if (per[k]) {
+              double th = 2.*pi*(oo[k] - org[k])/L0;
+              q1[6*j + 2*k] += vol*cos(th); q1[6*j + 2*k + 1] += vol*sin(th);
+            }
+        }
 
         u1x[j] += vol*u.x[];
         u1y[j] += vol*u.y[];
@@ -623,6 +646,14 @@ void countDropsBubble_app (char *name_1, char *name_2, char *name_3,
         c2x[j] += vol*o.x;
         c2y[j] += vol*o.y;
         c2z[j] += vol*o.z;
+        {
+          double oo[3] = {o.x, o.y, o.z};
+          for (int k = 0; k < 3; k++)
+            if (per[k]) {
+              double th = 2.*pi*(oo[k] - org[k])/L0;
+              q2[6*j + 2*k] += vol*cos(th); q2[6*j + 2*k + 1] += vol*sin(th);
+            }
+        }
 
         u2x[j] += vol*u.x[];
         u2y[j] += vol*u.y[];
@@ -648,12 +679,14 @@ void countDropsBubble_app (char *name_1, char *name_2, char *name_3,
     MPI_Allreduce(MPI_IN_PLACE, c1x, n1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE, c1y, n1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE, c1z, n1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, q1, 6*n1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
   }
   if (n2 > 0) {
     MPI_Allreduce(MPI_IN_PLACE, v2,  n2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE, c2x, n2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE, c2y, n2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE, c2z, n2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, q2, 6*n2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
   }
 #endif
 
@@ -663,10 +696,24 @@ void countDropsBubble_app (char *name_1, char *name_2, char *name_3,
   for (int j = 0; j < n2; j++) c2y[j] = 0.;
 #endif
 
+  // reference point: circular mean along periodic directions, raw centroid otherwise
+  for (int ph = 1; ph <= 2; ph++) {
+    int n = ph == 1 ? n1 : n2;
+    double *v = ph == 1 ? v1 : v2, *q = ph == 1 ? q1 : q2, *r = ph == 1 ? r1 : r2;
+    double *cc[3] = {ph == 1 ? c1x : c2x, ph == 1 ? c1y : c2y, ph == 1 ? c1z : c2z};
+    for (int j = 0; j < n; j++)
+      for (int k = 0; k < 3; k++) {
+        double cs = q[6*j + 2*k], sn = q[6*j + 2*k + 1];
+        r[3*j + k] = (per[k] && (cs != 0. || sn != 0.)) ?
+          pwrap (org[k] + L0*atan2(sn, cs)/(2.*pi), org[k], true) :
+          (v[j] > 0. ? cc[k][j]/v[j] : 0.);
+      }
+  }
+
   // Central second moments about the (now global) centroid, with the same
   // cell-to-tag assignment (nearest_tag for sub-threshold interfacial cells)
-  // and weights as the volume loop above. Not periodic-aware, like the
-  // centroid. In AXI runs only the axial component (xx) is meaningful.
+  // and weights as the volume loop above, about the reference point (shifted to the
+  // centroid after the reduction). In AXI runs only the axial component (xx) is meaningful.
   foreach(serial) {
     coord o = {x, y, z};
 
@@ -674,7 +721,9 @@ void countDropsBubble_app (char *name_1, char *name_2, char *name_3,
       int j = (m1[] > 0) ? (int)m1[] - 1 : nearest_tag (point, m1, n1);
       if (j >= 0 && j < n1 && v1[j] > 0.) {
         double vol = dv()*c[];
-        double dx_ = o.x - c1x[j]/v1[j], dy_ = o.y - c1y[j]/v1[j], dz_ = o.z - c1z[j]/v1[j];
+        double dx_ = pmi (o.x - r1[3*j], per[0]), dy_ = pmi (o.y - r1[3*j + 1], per[1]),
+          dz_ = pmi (o.z - r1[3*j + 2], per[2]);
+        f1[3*j] += vol*dx_; f1[3*j + 1] += vol*dy_; f1[3*j + 2] += vol*dz_;
         s1xx[j] += vol*dx_*dx_; s1yy[j] += vol*dy_*dy_; s1zz[j] += vol*dz_*dz_;
         s1xy[j] += vol*dx_*dy_; s1xz[j] += vol*dx_*dz_; s1yz[j] += vol*dy_*dz_;
       }
@@ -684,12 +733,33 @@ void countDropsBubble_app (char *name_1, char *name_2, char *name_3,
       int j = (m2[] > 0) ? (int)m2[] - 1 : nearest_tag (point, m2, n2);
       if (j >= 0 && j < n2 && v2[j] > 0.) {
         double vol = dv()*(1. - c[]);
-        double dx_ = o.x - c2x[j]/v2[j], dy_ = o.y - c2y[j]/v2[j], dz_ = o.z - c2z[j]/v2[j];
+        double dx_ = pmi (o.x - r2[3*j], per[0]), dy_ = pmi (o.y - r2[3*j + 1], per[1]),
+          dz_ = pmi (o.z - r2[3*j + 2], per[2]);
+        f2[3*j] += vol*dx_; f2[3*j + 1] += vol*dy_; f2[3*j + 2] += vol*dz_;
         s2xx[j] += vol*dx_*dx_; s2yy[j] += vol*dy_*dy_; s2zz[j] += vol*dz_*dz_;
         s2xy[j] += vol*dx_*dy_; s2xz[j] += vol*dx_*dz_; s2yz[j] += vol*dy_*dz_;
       }
     }
   }
+
+  // centroid = reference + first moment about it
+#ifdef _MPI
+  if (n1 > 0) MPI_Allreduce(MPI_IN_PLACE, f1, 3*n1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+  if (n2 > 0) MPI_Allreduce(MPI_IN_PLACE, f2, 3*n2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+#endif
+  for (int ph = 1; ph <= 2; ph++) {
+    int n = ph == 1 ? n1 : n2;
+    double *v = ph == 1 ? v1 : v2, *r = ph == 1 ? r1 : r2, *f = ph == 1 ? f1 : f2;
+    double *cc[3] = {ph == 1 ? c1x : c2x, ph == 1 ? c1y : c2y, ph == 1 ? c1z : c2z};
+    for (int j = 0; j < n; j++)
+      if (v[j] > 0.)
+        for (int k = 0; k < 3; k++)
+          cc[k][j] = v[j]*pwrap (r[3*j + k] + f[3*j + k]/v[j], org[k], per[k]);
+  }
+#if AXI
+  for (int j = 0; j < n1; j++) c1y[j] = 0.;
+  for (int j = 0; j < n2; j++) c2y[j] = 0.;
+#endif
 
   // Volume conservation check: orphan/(tagged + orphan) is the fraction of
   // the VOF volume that could not be assigned to any tag (debris and
@@ -783,9 +853,10 @@ void countDropsBubble_app (char *name_1, char *name_2, char *name_3,
         dA1_2[q]  += dVc_2;
         if (v1[q] > 0.) { // A_c |delta_c| |x_c - x_i|
           coord xc = {c1x[q]/v1[q], c1y[q]/v1[q], c1z[q]/v1[q]};
-          double r = sqrt(sq(oi.x - xc.x) + sq(oi.y - xc.y) + sq(oi.z - xc.z));
+          double r = sqrt(sq(pmi (oi.x - xc.x, per[0])) + sq(pmi (oi.y - xc.y, per[1])) + sq(pmi (oi.z - xc.z, per[2])));
           xe1[q] += dVc_2*r;
-          double re = sqrt(sq(oc0.x - xc.x) + sq(oc0.y - xc.y) + sq(oc0.z - xc.z)) + half_diag;
+          double re = sqrt(sq(pmi (oc0.x - xc.x, per[0])) + sq(pmi (oc0.y - xc.y, per[1]))
+                           + sq(pmi (oc0.z - xc.z, per[2]))) + half_diag;
           ext1[q] = max(ext1[q], re);
         }
       }
@@ -802,9 +873,10 @@ void countDropsBubble_app (char *name_1, char *name_2, char *name_3,
         dA2_2[q]  += dVc_2;
         if (v2[q] > 0.) { // A_c |delta_c| |x_c - x_i|
           coord xc = {c2x[q]/v2[q], c2y[q]/v2[q], c2z[q]/v2[q]};
-          double r = sqrt(sq(oi.x - xc.x) + sq(oi.y - xc.y) + sq(oi.z - xc.z));
+          double r = sqrt(sq(pmi (oi.x - xc.x, per[0])) + sq(pmi (oi.y - xc.y, per[1])) + sq(pmi (oi.z - xc.z, per[2])));
           xe2[q] += dVc_2*r;
-          double re = sqrt(sq(oc0.x - xc.x) + sq(oc0.y - xc.y) + sq(oc0.z - xc.z)) + half_diag;
+          double re = sqrt(sq(pmi (oc0.x - xc.x, per[0])) + sq(pmi (oc0.y - xc.y, per[1]))
+                           + sq(pmi (oc0.z - xc.z, per[2]))) + half_diag;
           ext2[q] = max(ext2[q], re);
         }
       }
@@ -860,6 +932,20 @@ void countDropsBubble_app (char *name_1, char *name_2, char *name_3,
     MPI_Allreduce(MPI_IN_PLACE, s2yz, n2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
   }
 #endif
+
+  // second moments about the reference -> about the centroid: S -= f f^T / V
+  for (int ph = 1; ph <= 2; ph++) {
+    int n = ph == 1 ? n1 : n2;
+    double *v = ph == 1 ? v1 : v2, *f = ph == 1 ? f1 : f2;
+    double *sxx = ph == 1 ? s1xx : s2xx, *syy = ph == 1 ? s1yy : s2yy, *szz = ph == 1 ? s1zz : s2zz;
+    double *sxy = ph == 1 ? s1xy : s2xy, *sxz = ph == 1 ? s1xz : s2xz, *syz = ph == 1 ? s1yz : s2yz;
+    for (int j = 0; j < n; j++)
+      if (v[j] > 0.) {
+        double a = f[3*j], b = f[3*j + 1], e = f[3*j + 2];
+        sxx[j] -= a*a/v[j]; syy[j] -= b*b/v[j]; szz[j] -= e*e/v[j];
+        sxy[j] -= a*b/v[j]; sxz[j] -= a*e/v[j]; syz[j] -= b*e/v[j];
+      }
+  }
 
   // interface file from the gas tags, volumes, areas and curvature of this call
   if (iface_name)
@@ -965,6 +1051,7 @@ void countDropsBubble_app (char *name_1, char *name_2, char *name_3,
   */
 
   free(v1); free(v2);
+  free(q1); free(q2); free(r1); free(r2); free(f1); free(f2);
   free(area1); free(area2);
 
   free(c1x); free(c1y); free(c1z);

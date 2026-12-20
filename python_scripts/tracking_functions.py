@@ -5,7 +5,7 @@ import numpy as np
 #
 EPS = 1.0e-14
 TOL = 1.0e-14
-# The tracking needs numpy only.
+# The tracking needs numpy only (scipy for cover_milp, large components only).
 AXI_FACTOR = 2.0*np.pi   # volume of an axisymmetric DPS / volume per radian
 EVENT_SHAPE = {"continuation": (1, 1), "breakup": (1, 2), "coalescence": (2, 1),
                "birth": (0, 1), "death": (1, 0)}
@@ -218,15 +218,23 @@ def extract_frame(bubble_stat_sorted, step_index, lbox_v, min_cells, maxlevel,
 # Geometry of groups of DPS
 # ------------------------------------------------------------------
 #
-def make_box(lbox_v, lmin_v, periodic_bc):
+def make_box(lbox_v, lmin_v, periodic_bc, centroids="raw"):
     #
+    """
+    (mask, length, origin, raw). raw: centroids are means of raw cell coordinates,
+    wrong for a DPS crossing a periodic face but additive, so group() combines
+    them without minimum image. periodic: periodic-aware centroids.
+    """
+    if centroids not in ("raw", "periodic"):
+        raise ValueError("centroids must be 'raw' or 'periodic'.")
     mask = np.asarray(periodic_bc, dtype=bool)
     #
-    return mask, np.asarray(lbox_v, dtype=float)[mask], np.asarray(lmin_v, dtype=float)[mask]
+    return (mask, np.asarray(lbox_v, dtype=float)[mask], np.asarray(lmin_v, dtype=float)[mask],
+            centroids == "raw")
 #
 def min_image(d, box):
     #
-    mask, length, _ = box
+    mask, length = box[:2]
     if np.any(mask):
         d[..., mask] -= length * np.round(d[..., mask] / length)
     #
@@ -234,7 +242,7 @@ def min_image(d, box):
 #
 def wrap(x, box):
     #
-    mask, length, origin = box
+    mask, length, origin = box[:3]
     if np.any(mask):
         x[..., mask] = (x[..., mask] - origin) % length + origin
     #
@@ -267,7 +275,8 @@ def group(frame, members, box, terms=()):
     a, b = members
     Va, Vb = vol[a], vol[b]
     V = Va + Vb
-    d = min_image(pos[b] - pos[a], box)
+    # raw centroids (box[3]) are additive: no minimum image
+    d = pos[b] - pos[a] if box[3] else min_image(pos[b] - pos[a], box)
     g = {
         "V": V,
         "x": wrap(pos[a] + d * (Vb / V)[:, None], box),
@@ -726,7 +735,7 @@ def calibrate(frame0, frame1, dt, box, event_type, order, chunk=2_000_000):
     D0, D1 = error_of(frame0, m0), error_of(frame1, m1)
     #
     # bound of the mismatch
-    mask, length, _ = box
+    mask, length = box[:2]
     pos0, pos1, vel0, vel1 = frame0["pos"], frame1["pos"], frame0["vel"], frame1["vel"]
     span = np.maximum(pos1.max(0) - pos0.min(0), pos0.max(0) - pos1.min(0))
     if order == 2:
@@ -1121,7 +1130,7 @@ def make_grid(pts, box):
     points have the same coordinate (2D) has a single cell.
     """
     #
-    mask, length, origin = box
+    mask, length, origin = box[:3]
     per = np.zeros(3, dtype=bool)
     per[:len(mask)] = mask
     L, O = np.zeros(3), np.zeros(3)
@@ -1177,6 +1186,7 @@ def grid_query(grid, q, radius):
     fin = np.isfinite(h)
     cq = grid_cell(grid, q)
     reach = np.ceil(radius[:, None] / np.where(fin, h, np.inf)[None]).max(1)
+    reach = np.minimum(np.nan_to_num(reach, nan=np.inf), nc.max())   # infinite radius: every cell
     reach = np.where(reach <= 1, 1, 2.0**np.ceil(np.log2(np.maximum(reach, 1)))).astype(np.int64)
     first = grid["start"]
     last = grid["start"] + grid["count"]          # end of each cell in the table
@@ -1650,6 +1660,55 @@ def rcm_order(k, enodes):
     #
     return order[::-1]
 #
+SEARCH_BUDGET = 200_000   # branches of the exact search before the MILP fallback
+#
+class _SearchBudget(Exception):
+    pass
+#
+def cover_milp(enodes, ecost, k, r, JL, tol):
+    #
+    """
+    Same minimum-cost exact cover as cover_component, solved as 0-1 integer
+    programs (scipy HiGHS), for the components where the search exceeds
+    SEARCH_BUDGET: large clusters, or no cover at all.
+    A cover with the event e costs at least JL + r_e (cover_component), so
+    the program is solved on the events with r_e < d only: if its optimum
+    z <= JL + d, no other event can be in a cheaper cover and z is optimal;
+    else d = z - JL and once more. d is quadrupled while there is no cover.
+    (HiGHS on all the events can spend minutes in its analytic centre.)
+    Returns the selected events, or None if there is no cover.
+    """
+    from scipy.optimize import milp, LinearConstraint, Bounds
+    from scipy.sparse import csr_matrix
+    #
+    r = np.asarray(r, dtype=float)
+    c_all = np.asarray(ecost, dtype=float)
+    scale = max(np.abs(c_all).max(), EPS)      # scale only: same optimum
+    d, final = tol * max(1.0, abs(JL)), False
+    while True:
+        sel = np.flatnonzero(r < d)
+        if len(sel) == len(r):
+            d = np.inf
+        rows = [v for e in sel for v in enodes[e]]
+        if len(set(rows)) == k:
+            cols = [i for i, e in enumerate(sel) for _ in enodes[e]]
+            A = csr_matrix((np.ones(len(rows)), (rows, cols)), shape=(k, len(sel)))
+            res = milp(c_all[sel] / scale, constraints=LinearConstraint(A, 1, 1),
+                       integrality=np.ones(len(sel)), bounds=Bounds(0, 1),
+                       options={"mip_rel_gap": 0.0})
+            if res.status not in (0, 2):
+                raise RuntimeError(f"cover_milp: {res.message}")
+            if res.status == 0:
+                z = float(c_all[sel][res.x > 0.5].sum())
+                margin = tol * max(1.0, abs(z))
+                if final or z <= JL + d - margin:
+                    return sorted(int(e) for e in sel[res.x > 0.5])
+                d, final = z - JL + margin, True       # holds every event of a cheaper cover
+                continue
+        if d == np.inf:
+            return None
+        d *= 4.0
+#
 def cover_component(enodes, ecost, k):
     #
     """
@@ -1669,6 +1728,7 @@ def cover_component(enodes, ecost, k):
     (over each sum separately) is not below the best cover found. Any cover
     with the event e costs at least J_L + r_e, J_L = sum lam + sum min(0, r),
     so the events with r_e >= ub - J_L cannot be in a cover cheaper than ub.
+    Past SEARCH_BUDGET branches the component is solved by cover_milp.
     The search looks for a cover cheaper than ub = J_L + d, with d doubled
     from the round-off margin until one is found: the first cover found is
     optimal, and the events kept are few while d is small.
@@ -1706,7 +1766,10 @@ def cover_component(enodes, ecost, k):
         best, best_cost = None, ub
         memo, chosen = {}, []
         def search(used, p, cost, rest0, rest1):
-            nonlocal best, best_cost
+            nonlocal best, best_cost, n_branch
+            n_branch += 1
+            if n_branch > SEARCH_BUDGET:
+                raise _SearchBudget
             while used >> p & 1:
                 p += 1
             if p == k:
@@ -1737,6 +1800,7 @@ def cover_component(enodes, ecost, k):
     cap = sum(max(0.0, max(ecost[e] for e in allc[v])) for v in range(k))
     limit = sys.getrecursionlimit()
     sys.setrecursionlimit(max(limit, k + 200))
+    n_branch = 0
     try:
         d = tol * max(1.0, abs(JL))
         while True:
@@ -1745,6 +1809,8 @@ def cover_component(enodes, ecost, k):
             if best is not None or ub == float("inf"):
                 break
             d *= 2.0
+    except _SearchBudget:
+        return cover_milp(enodes, ecost, k, r, JL, tol)
     finally:
         sys.setrecursionlimit(limit)
     #
@@ -1878,7 +1944,11 @@ def failed_nodes(n0, n1, candidates):
     """
     #
     n_nodes = n0 + n1
-    ev_nodes = [nodes for _, _, nodes in candidate_nodes(n0, candidates)]
+    cn = candidate_nodes(n0, candidates)
+    ev_nodes = [nodes for _, _, nodes in cn]
+    # the real costs: same existence answer, but unit costs make the
+    # cover search (and HiGHS) degenerate on large components
+    ev_cost = [float(candidates[t]["cost"][e]) for t, e, _ in cn]
     parent = np.arange(n_nodes)
     def root(v):
         while parent[v] != v:
@@ -1910,7 +1980,7 @@ def failed_nodes(n0, n1, candidates):
                 for comp_nodes, comp_ev in reduced[1]:
                     b2 = {v: b for b, v in enumerate(comp_nodes)}
                     if cover_component([tuple(b2[v] for v in sub[e]) for e in comp_ev],
-                                       [1.0] * len(comp_ev), len(comp_nodes)) is None:
+                                       [ev_cost[events[e]] for e in comp_ev], len(comp_nodes)) is None:
                         ok = False
                         break
         if not ok:

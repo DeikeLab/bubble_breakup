@@ -107,7 +107,7 @@ def to_json(x):
 #
 def make_config(input_dir, res, is_2d, axi, lbox_v, lmin_v, N_start, st, min_cells,
                 periodic_bc, order, event_types, do_debug, outdir, contact, calibration,
-                gate_max):
+                gate_max, centroids="raw"):
     #
     """
     Validate the inputs of run_case() and return them, normalized, as a
@@ -180,7 +180,7 @@ def make_config(input_dir, res, is_2d, axi, lbox_v, lmin_v, N_start, st, min_cel
         # the cleaning treat them as 3D
         "is_2d_track": 0 if axi == 1 else is_2d,
         "lbox_v": lbox_v, "lmin_v": lmin_v, "periodic_bc": periodic_bc,
-        "box": make_box(lbox_v, lmin_v, periodic_bc),
+        "box": make_box(lbox_v, lmin_v, periodic_bc, centroids), "centroids": centroids,
         "N_start": N_start, "st": st, "min_cells": min_cells,
         "order": order, "event_types": event_types, "do_debug": do_debug,
         "contact": contact, "calibration": calibration, "gate_max": gate_max,
@@ -610,6 +610,7 @@ def run_case(
     workers=1,
     calibration='anchors',
     gate_max=np.inf,
+    centroids='raw',
 ):
     #
     """
@@ -640,7 +641,7 @@ def run_case(
     # 0. inputs and output files
     cfg, outdir = make_config(input_dir, res, is_2d, axi, lbox_v, lmin_v, N_start, st,
                               min_cells, periodic_bc, order, event_types, do_debug, outdir,
-                              contact, calibration, gate_max)
+                              contact, calibration, gate_max, centroids)
     os.makedirs(outdir, exist_ok=True)
     initial_genealogy_file = outdir / 'initial_genealogy.json'
     raw_history_file = outdir / 'event_history_raw.out'
@@ -658,6 +659,7 @@ def run_case(
     print("tagging_dir =", cfg["tagging_dir"])
     print("work_dir    =", cfg["work_dir"])
     print("res         =", cfg["res"])
+    print("centroids   =", cfg["centroids"])
     print("N_start =", cfg["N_start"], "N_end =", N_end, "st =", cfg["st"])
     print("====================================================")
     #
@@ -758,7 +760,7 @@ def main():
     parser.add_argument('--N_start', type=int, default=0, help='First row/index in num_bubbles_droplets_f1.out.')
     parser.add_argument('--N_end', type=int, default=None, help='Exclusive upper index. Default: process all available pairs.')
     parser.add_argument('--st', type=int, default=1, help='Stride between snapshots.')
-    parser.add_argument('--min_cells', type=int, default=4, help='Resolution threshold N_c: minimum equivalent diameter of a DPS, in cells of the finest level. Default: 4 (2026-12 rerun; the 2026-10 data used 6).')
+    parser.add_argument('--min_cells', type=int, default=4, help='Resolution threshold N_c: minimum equivalent diameter of a DPS, in cells of the finest level. Default: 4.')
     #
     parser.add_argument('--lbox', type=float, nargs=3, required=True, metavar=('LX', 'LY', 'LZ'), help='Domain lengths.')
     parser.add_argument(
@@ -812,6 +814,9 @@ def main():
     parser.add_argument('--gate_max', type=float, default=np.inf,
                         help='Largest factor g of the bounds g C_V, g C_X (g = 1, 2, 4, ...) tried '
                              'when no exact cover exists; 1 = calibrated bounds only. Default: no limit.')
+    parser.add_argument('--centroids', choices=('raw', 'periodic'), default='raw',
+                        help='Centroids of the tagging. raw (default): means of the raw cell '
+                             'coordinates (older my_funcs.h). periodic: periodic-aware (current my_funcs.h).')
     parser.set_defaults(overwrite=True)
     #
     args = parser.parse_args()
@@ -837,6 +842,7 @@ def main():
         workers=args.workers,
         calibration=args.calibration,
         gate_max=args.gate_max,
+        centroids=args.centroids,
     )
 #
 if __name__ == '__main__':
