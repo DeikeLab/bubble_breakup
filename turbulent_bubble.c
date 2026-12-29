@@ -155,8 +155,9 @@ int main (int argc, char * argv[]) {
 #endif
 
   /**
-    Set tolerance and number of iterations. */
+    Set the tolerance. */
 
+  /*
   if(single_ph == 1) {
     TOLERANCE = 1e-4;
   }
@@ -165,6 +166,8 @@ int main (int argc, char * argv[]) {
     NITERMAX = 50;
     NITERMIN = 5;
   }
+  */
+  TOLERANCE = 1e-4;
 
   /**
     Set the input counter of ensembles */
