@@ -1,7 +1,8 @@
 /**
    Set-up of HIT without and with emulsions/droplets/bubbles */
 
-#include "navier-stokes/centered.h"
+//#include "navier-stokes/centered.h"
+#include "sandbox/navier-stokes/centered.h"
 #define mu(f)  (1./(clamp(f,0,1)*(1./mu1 - 1./mu2) + 1./mu2))
 #include "two-phase.h"
 #include "navier-stokes/conserving.h"
