@@ -560,6 +560,7 @@ mgstats viscosity (vector u, face vector mu, scalar rho, double dt,
   restriction ({mu,rhoc});
   struct Viscosity p = { mu, rhoc, dt };
   mg_register_op (residual_viscosity, apply_viscosity, MG_NULL_NONE, 1);   // identity term
+  mg_guess0 = (scalar *){r}, mg_guess0_differs = guess;   // stock retry: from u*, as stock
   mgstats s = mg_solve ((scalar *){u}, (scalar *){r},
 			residual_viscosity, relax_viscosity, &p, nrelax, res);
 

@@ -15,6 +15,12 @@ V-cycles for a robust BiCGStab accelerated by the same V-cycle, and the number o
 that preconditioner. Convergence is always checked on the true residual at the same tolerance;
 if BiCGStab fails, plain V-cycles (stock algorithm) finish the solve.
 
+3. **Stock retry.** A solve that ends unconverged, or whose residual becomes non-finite, or
+grows above `MG_RGROW` times the initial one in an over-relaxed cycle, is redone from its initial guess by the stock
+algorithm (weight 1, nrelax up to 100, NITERMAX cycles). A plain cycle that increases the
+residual drops the over-relaxation for the rest of the solve, and nrelax follows the stock rule
+up to 100 once BiCGStab is no longer possible. `MG_ROBUST=0` restores the previous behaviour.
+
 ## Use
 
 Put this file, [viscosity_fast.h](viscosity_fast.h) and the two one-line files `poisson.h` and
@@ -150,6 +156,12 @@ static double mg_pomega = 1.;   // fixed weight of single-unknown solves (MG_POM
 static double mg_ostab = 0.7;   // BiCGStab omega stabilisation threshold (MG_OSTAB, 0: off)
 static int mg_useapply = 1;     // dedicated operator applications (MG_APPLY=0: generic path)
 static int mg_oclass = 1;
+static int mg_robust = 1;       // stock retry, weight drop, uncapped nrelax (MG_ROBUST=0: off)
+/* stock initial guess of the next solve, if the caller has it unchanged during the solve
+   (viscosity_fast.h: u*, its right-hand side): the retry then needs no copy of the guess;
+   mg_guess0_differs: the solve starts from another guess */
+scalar * mg_guess0 = NULL;
+bool mg_guess0_differs = true;
 #define MG_CJUMP 1.5
 /* a relaxation function starts with MG_OPREP: local copies of the weights, so that the
    compiler need not reload the globals after every store into the field */
@@ -193,6 +205,8 @@ static int mg_mode (void)
     if (os) mg_ostab = atof (os);
     char * ap = getenv ("MG_APPLY");
     if (ap) mg_useapply = atoi (ap);
+    char * rb = getenv ("MG_ROBUST");
+    if (rb) mg_robust = atoi (rb);
     if (mg_auto == 2 || getenv ("MG_REPORT")) mg_report = true;
     init = 1;
   }
@@ -212,6 +226,7 @@ static int mg_mode (void)
 #define MG_WANT 0.5       // see mg_free_slots()
 #define MG_DOMEGA 0.1     // probe step of the weights
 #define MG_OMOVE 1.02     // accept a weight probe if this much more efficient
+#define MG_RGROW 10.      // stock retry if the residual grows this much above the initial one
 
 typedef struct {
   double (* residual) (scalar *, scalar *, scalar *, void *);
@@ -274,7 +289,7 @@ static int mg_find_op (double (* residual) (scalar *, scalar *, scalar *, void *
 typedef struct {
   double (* fres) (scalar *, scalar *, scalar *, void *);
   int idx, nl, nrelax, nrk, dir, singular, lin;  // lin: -1 untested, 1 linear, 0 no BiCGStab
-  long n, nk, nfb, nref, cyc, cyck, cycfb, nks, tn;
+  long n, nk, nfb, nref, cyc, cyck, cycfb, nks, tn, nret, cycr;
   double rk, work, want, stall, tplain, tkry, ttot, tfb;
   double rkn[MG_NRMAX + 1], pfn[MG_NRMAX + 1]; // per preconditioner nrelax: Krylov reduction per
                                               // V-cycle, fallbacks per Krylov solve (EMA)
@@ -289,6 +304,11 @@ static MgState mg_st[MG_NST];
 static int mg_nst = 0;
 static long mg_breakdown = 0, mg_omegafix = 0, mg_restart = 0, mg_capped = 0, mg_nonfinite = 0,
   mg_grew = 0, mg_nonlinear = 0;
+/* stock retries by cause (non-finite, growth, unconverged), retries still unconverged, retries
+   without a saved guess, saved guess lent to BiCGStab, weight drops, cycles above MG_NRMAX,
+   unconverged solves not retried (they were the stock algorithm already) */
+static long mg_ret[3] = {0, 0, 0}, mg_retfail = 0, mg_nosave = 0, mg_lent = 0, mg_odrop = 0,
+  mg_uncap = 0, mg_retskip = 0;
 
 static MgState * mg_find (int idx, int nl, int nrelax,
 			  double (* fres) (scalar *, scalar *, scalar *, void *))
@@ -302,6 +322,7 @@ static MgState * mg_find (int idx, int nl, int nrelax,
   s->nrelax = s->nrk = nrelax > 0 ? min (nrelax, MG_NRMAX) : 4;
   s->dir = 1; s->singular = -1; s->lin = -1;
   s->n = s->nk = s->nfb = s->nref = s->cyc = s->cyck = s->cycfb = s->nks = s->tn = 0;
+  s->nret = s->cycr = 0;
   s->rk = s->work = s->want = s->stall = s->tplain = s->tkry = s->ttot = s->tfb = 0.;
   s->bpos = s->bn = s->bcnt[0] = s->bcnt[1] = 0;
   s->bsum[0] = s->bsum[1] = s->btm[0] = s->btm[1] = 0.;
@@ -333,9 +354,9 @@ event mg_stats_report (t = end)
       scalar v = {s->idx};
       int op = mg_find_op (s->fres), ow = s->nl > 1 && (op < 0 || mg_aomega[op]);
       fprintf (stderr, "mg: %-8s solves %ld krylov %ld refused %ld fallback %ld"
-	       " cycles %ld (krylov %ld fallback %ld) nrelax %d (krylov %d)",
-	       v.name ? v.name : "?", s->n, s->nk, s->nref, s->nfb, s->cyc, s->cyck, s->cycfb,
-	       s->nrelax, s->nrk);
+	       " retry %ld cycles %ld (krylov %ld fallback %ld retry %ld) nrelax %d (krylov %d)",
+	       v.name ? v.name : "?", s->n, s->nk, s->nref, s->nfb, s->nret, s->cyc, s->cyck,
+	       s->cycfb, s->cycr, s->nrelax, s->nrk);
       if (ow)
 	fprintf (stderr, " omega %.2f/%.2f", s->omega, s->omegac);
       else if (s->nl == 1 && mg_pomega != 1.)
@@ -348,6 +369,9 @@ event mg_stats_report (t = end)
 	     " nonlinear %ld datasize-growth %ld datasize %ld\n",
 	     mg_breakdown, mg_omegafix, mg_restart, mg_capped, mg_nonfinite, mg_nonlinear,
 	     mg_grew, (long) (datasize/sizeof(double)));
+    fprintf (stderr, "mg: retry nonfinite %ld growth %ld unconverged %ld failed %ld nosave %ld"
+	     " lent %ld omegadrop %ld uncapped %ld stockalready %ld\n", mg_ret[0], mg_ret[1],
+	     mg_ret[2], mg_retfail, mg_nosave, mg_lent, mg_odrop, mg_uncap, mg_retskip);
   }
 }
 
@@ -472,7 +496,9 @@ V-cycles; `x` holds the best iterate and `*resa` its true residual.
 Basilisk never shrinks the per-cell data size (`datasize`): every temporary field allocated
 here would slow down all later cycles of all solvers. Only 6 temporary lists are allocated
 (`xb`, `ph`, `rh`, `pp`, `v`, `t`): `dz` is the caller's idle correction field and `sh` shares
-the storage of `ph`. The residual function adds one face vector of scratch (`dimension` fields).
+the storage of `ph`; `xs`, if not NULL, serves as `xb` (the caller's copy of the initial guess,
+when keeping both would grow datasize). The residual function adds one face vector of scratch
+(`dimension` fields).
 The caller counts any growth of `datasize` during the solve (report: `datasize-growth`).
 
 Non-finite values: every Krylov coefficient is checked with `isfinite()`, and the max-norms of
@@ -488,9 +514,9 @@ type never uses BiCGStab again (`*lin = 0`). */
 
 static int mg_bicgstab (MgCtx * c, scalar * kx, scalar * b, scalar * r, scalar * dz,
 			int nrelax, double tol, int maxit, double * resa, int * singular,
-			int * lin)
+			int * lin, scalar * xs)
 {
-  scalar * xb = mg_clone (kx, 1), * ph = mg_clone (kx, 1), * sh = ph,
+  scalar * xb = xs ? xs : mg_clone (kx, 1), * ph = mg_clone (kx, 1), * sh = ph,
     * rh = mg_clone (b, 0), * pp = mg_clone (b, 0),
     * v = mg_clone (b, 0), * t = mg_clone (b, 0);
   double vol = 0.;
@@ -635,7 +661,9 @@ static int mg_bicgstab (MgCtx * c, scalar * kx, scalar * b, scalar * r, scalar *
     mg_copy (kx, xb);
     *resa = c->residual (kx, b, r, c->data);
   }
-  delete (xb), free (xb); delete (ph), free (ph);
+  if (!xs)
+    delete (xb), free (xb);
+  delete (ph), free (ph);
   delete (rh), free (rh); delete (pp), free (pp);
   delete (v), free (v); delete (t), free (t);
   return ncyc;
@@ -696,7 +724,7 @@ static mgstats mg_solve_auto (scalar * a, scalar * b,
 			      double (* residual) (scalar *, scalar *, scalar *, void *),
 			      void (* relax) (scalar *, scalar *, int, void *),
 			      void * data, int nrelax, scalar * res, int minlevel,
-			      double tolerance, int stockmode)
+			      double tolerance, int stockmode, scalar * g0)
 {
   MgState * S = mg_find (a[0].i, list_len (a), nrelax, residual);
   int op = mg_find_op (residual);
@@ -709,6 +737,13 @@ static mgstats mg_solve_auto (scalar * a, scalar * b,
   scalar * da = mg_clone (a, 1), * pres = res;
   if (!res)
     res = list_clone (b);
+  /* copy of the initial guess for a stock retry: in freed slots (no datasize growth), or in new
+     ones once this solve type has needed a retry */
+  int nl = list_len (a), nfree = mg_free_slots(), why = 0, lent = 0;
+  int pure = !g0 || !mg_guess0_differs;   // so far the stock algorithm from the stock guess
+  scalar * a0 = NULL;
+  if (!g0 && !stockmode && mg_robust && (nfree >= nl || S->nret > 0))
+    a0 = list_clone (a), mg_copy (a0, a);
   mgstats s = {0};
   double sum = 0., ncell = 0.;
   scalar rhs = b[0];
@@ -721,6 +756,7 @@ static mgstats mg_solve_auto (scalar * a, scalar * b,
      one-cycle solves: converged, but less accurate beyond the tolerance (dispersion.c). */
   timer T0 = timer_start();
   int n = nrelax > 0 ? (stockmode ? nrelax : min (nrelax, MG_NRMAX)) : 4, npl = 0, nkry = 0;
+  if (n != (nrelax > 0 ? nrelax : 4)) pure = 0;
   double tpc[MG_NRMAX + 1];  // time of the plain cycles per nrelax (nrelax changes within a solve)
   int npc[MG_NRMAX + 1];
   for (int m = 0; m <= MG_NRMAX; m++)
@@ -767,12 +803,13 @@ static mgstats mg_solve_auto (scalar * a, scalar * b,
   if (!stockmode)
     cp = mg_cost (S, n, 0), ck = mg_cost (S, S->nrk, 1);
   int kallow = S->lin != 0 &&
-    (S->stall > MG_WANT || mg_free_slots() >= 6*list_len (a) + dimension), stalled = 0;  // peak of mg_bicgstab()
+    (S->stall > MG_WANT || nfree >= 6*nl + dimension), stalled = 0;  // peak of mg_bicgstab()
   /* a stalled cycle switches to BiCGStab, unless BiCGStab with this preconditioner has mostly
      failed lately (it would then cost its cycles and fall back anyway): the cost model decides */
   double pf = S->pfn[S->nrk];
   for (s.i = 0; s.i < NITERMAX && (s.i < NITERMIN || s.resa > tolerance); s.i++) {
     double tc0 = stockmode ? 0. : timer_elapsed (T0);
+    if (mg_omega != 1. || mg_omegac != 1.) pure = 0;
     mg_cycle (a, res, da, relax, data, n, minlevel, grid->maxdepth);
     s.resa = residual (a, b, res, data);
     if (!stockmode && n <= MG_NRMAX)
@@ -790,6 +827,13 @@ static mgstats mg_solve_auto (scalar * a, scalar * b,
       resb = s.resa;
       continue;
     }
+    /* non-finite, or diverging with a weight other than 1 (stock cycles may well raise the
+       residual at first): stock retry */
+    if (mg_robust && (!(s.resa < HUGE) || (s.resa > tolerance && s.resa > MG_RGROW*s.resb &&
+					   (mg_omega != 1. || mg_omegac != 1.)))) {
+      why = s.resa < HUGE ? 2 : 1, s.i++;
+      break;
+    }
     // only finite, positive residuals (the test suite traps floating-point exceptions)
     if (!(s.resa > tolerance && resb > 0. && tolerance > 0.)) {
       resb = s.resa;
@@ -799,18 +843,32 @@ static mgstats mg_solve_auto (scalar * a, scalar * b,
     double rk = mg_rk (S, S->nrk);
     resb = s.resa;
     if (!(q < MG_QSTALL)) stalled = 1;
+    if (mg_robust && q > 1. && (mg_omega != 1. || mg_omegac != 1.)) {  // worse: weight 1 from now on
+      mg_omega = mg_omegac = 1., mg_odrop++;
+      if (olearn) {
+	if (oprobe && oslot)                       // the probed weight: probe the other way
+	  S->odir[S->opar] = - S->odir[S->opar];
+	else
+	  S->omega = 1. + 0.5*(S->omega - 1.), S->omegac = 1. + 0.5*(S->omegac - 1.);
+	S->opos = 0, oprobe = 0;
+      }
+    }
     if (s.i + 1 >= NITERMIN &&
 	((!(q < MG_QSTALL) && pf < 0.5) ||
 	 ck*R/rk + 2.*ck + pf*cp*R/(- log (q)) < cp*R/(- log (q)))) {
       wanted = 1;
-      if ((kallow || s.i >= NITERMAX/2) && NITERMAX - s.i >= 8) {  // room for BiCGStab + fallback
+      if ((kallow || s.i >= NITERMAX/2) && S->lin != 0 && NITERMAX - s.i >= 8) {  // room for BiCGStab + fallback
 	krylov = 1; s.i++;
 	break;
       }
     }
-    if (q > 1./1.2 && n < MG_NRMAX) n++;           // stock rule
+    /* stock rule, capped at MG_NRMAX while BiCGStab is still possible */
+    int nmax = !mg_robust || (S->lin != 0 && NITERMAX - s.i >= 9) ? MG_NRMAX : 100;
+    if (q > 1./1.2 && n >= nmax && n < 100) pure = 0;
+    if (q > 1./1.2 && n < nmax) n++;
     else if (q < 0.1 && n > 2) n--;
-    cp = mg_cost (S, n, 0);
+    if (n > MG_NRMAX) mg_uncap++;
+    cp = mg_cost (S, min (n, MG_NRMAX), 0);
   }
   s.nrelax = n, S->nrelax = n;                     // returned: callers such as centered.h pass it back
   if (!stockmode) {
@@ -848,9 +906,15 @@ static mgstats mg_solve_auto (scalar * a, scalar * b,
 	S->singular = -1;
     if (S->singular < 0)
       S->tn = grid->tn, S->nks = S->nk;
+    /* the saved guess becomes BiCGStab's best-iterate copy when both would not fit in freed
+       slots (datasize as without the copy): a retry then starts from BiCGStab's result */
+    scalar * xs = a0 && mg_free_slots() < 6*nl + dimension ? a0 : NULL;
+    if (xs) lent = 1, mg_lent++;
     size_t ds0 = datasize;
     nkry = mg_bicgstab (&c, a, b, res, da, nuse, tolerance, maxit, &s.resa, &S->singular,
-			&S->lin);
+			&S->lin, xs);
+    if (xs && s.resa > tolerance)
+      mg_copy (a0, a);
     if (datasize > ds0) mg_grew++;                 // the memory gate missed a temporary
     tkr = timer_elapsed (T0) - tk0;
     rkry = s.resa;
@@ -877,6 +941,10 @@ static mgstats mg_solve_auto (scalar * a, scalar * b,
 	mg_cycle (a, res, da, relax, data, nr, minlevel, grid->maxdepth);
 	s.resa = residual (a, b, res, data);
 	work += MG_CP(nr);
+	if (mg_robust && !(s.resa < HUGE)) {
+	  why = 1, s.i++;
+	  break;
+	}
 	if (s.resa > tolerance) {
 	  if (resb/s.resa < 1.2 && nr < 100) nr++;
 	  else if (resb/s.resa > 10 && nr > 2) nr--;
@@ -885,6 +953,47 @@ static mgstats mg_solve_auto (scalar * a, scalar * b,
       }
       tfb = timer_elapsed (T0) - tf0;
       S->cycfb += s.i - i0;
+    }
+  }
+
+  /* stock retry from the caller's stock guess, else from the initial guess (or the BiCGStab
+     result it was lent for), else (no copy) from the last iterate if no worse, else from zero:
+     weight 1, nrelax up to 100, a full NITERMAX budget */
+  if (!why && mg_robust && !stockmode && tolerance > 0. && s.resa > tolerance) {
+    if (krylov || !pure) why = 3;
+    else mg_retskip++;                             // plain stock cycles all along: same result
+  }
+  if (why) {
+    int i0 = s.i, nr = nrelax > 0 ? nrelax : 4, i;
+    double rf = s.resa;
+    int zero = !(s.resb < HUGE) || (!g0 && !a0 && !(rf <= s.resb));  // non-finite guess: zero
+    const char * from = zero ? "zero" : g0 ? "stock guess" :
+      a0 ? (lent ? "bicgstab result" : "initial guess") : "last iterate";
+    mg_ret[why - 1]++, S->nret++;
+    if (zero)
+      mg_set (a, 0.), mg_nosave += !g0 && !a0;
+    else if (g0 || a0)
+      mg_copy (a, g0 ? g0 : a0);
+    mg_omega = mg_omegac = 1.;
+    double rb = s.resa = residual (a, b, res, data);
+    for (i = 0; i < NITERMAX && (i < NITERMIN || s.resa > tolerance); i++) {
+      mg_cycle (a, res, da, relax, data, nr, minlevel, grid->maxdepth);
+      s.resa = residual (a, b, res, data);
+      work += MG_CP(nr);
+      if (s.resa > tolerance) {
+	if (rb/s.resa < 1.2 && nr < 100) nr++;
+	else if (rb/s.resa > 10 && nr > 2) nr--;
+      }
+      rb = s.resa;
+    }
+    s.i += i, s.nrelax = S->nrelax = nr, S->cycr += i;
+    if (s.resa > tolerance) mg_retfail++;
+    if (pid() == 0) {
+      scalar v = a[0];
+      fprintf (stderr, "mg: stock retry of %s (%s, from %s): %d cycles res %g -> %g,"
+	       " stock %d cycles res %g, tolerance %g\n", v.name ? v.name : "?",
+	       why == 1 ? "non-finite" : why == 2 ? "growth" : "unconverged", from,
+	       i0, s.resb, rf, i, s.resa, tolerance), fflush (stderr);
     }
   }
 
@@ -957,6 +1066,8 @@ static mgstats mg_solve_auto (scalar * a, scalar * b,
   if (!pres)
     delete (res), free (res);
   delete (da), free (da);
+  if (a0)
+    delete (a0), free (a0);
   return s;
 }
 
@@ -976,13 +1087,16 @@ mgstats mg_solve (scalar * a, scalar * b,
 		  double tolerance = TOLERANCE)
 {
   int mode = mg_mode();
+  scalar * g0 = mg_guess0;
+  mg_guess0 = NULL;
+  if (!g0) mg_guess0_differs = true;
   if (mode) {
     int blk = 0;
     for (scalar s in a)
       if (s.block > 1) blk = 1;
     if (!blk)
       return mg_solve_auto (a, b, residual, relax, data, nrelax, res, minlevel,
-			    tolerance, mode == 2);
+			    tolerance, mode == 2, g0);
   }
 
   /**
